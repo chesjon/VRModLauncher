@@ -268,6 +268,8 @@ export default function App() {
       await loadUevrList();
       if (activeBundle) {
         await saveGameSettings({ selectedUevrTag: rel.tag });
+      } else {
+        await refreshState();
       }
     } catch (e) {
       setErrorBanner(String(e));
@@ -383,11 +385,8 @@ export default function App() {
 
   const handleLaunchVR = async () => {
     if (!activeBundle) return;
+    if (!activeBundle.uevrReady || !activeBundle.modStatus.profileExists) return;
     setErrorBanner(null);
-
-    if (selectedUevrRelease && !selectedUevrRelease.dllsHealthy) {
-      await handleInstallUevr(selectedUevrRelease);
-    }
 
     setBusyLaunch(true);
     try {
@@ -403,6 +402,7 @@ export default function App() {
 
   const handleInjectRunning = async () => {
     if (!activeBundle) return;
+    if (!activeBundle.uevrReady || !activeBundle.modStatus.profileExists) return;
     setErrorBanner(null);
     setBusyLaunch(true);
     try {
@@ -646,28 +646,57 @@ export default function App() {
                   </div>
 
                   <div className="hero-right">
-                    {activeBundle.processRunning && !activeBundle.processInjected ? (
-                      <button
-                        className="btn-launch-vr"
-                        disabled={busyLaunch || busyInstall}
-                        onClick={handleInjectRunning}
-                      >
-                        {busyLaunch ? "INJECTING..." : "INJECT UEVR"}
-                      </button>
-                    ) : (
-                      <button
-                        className="btn-launch-vr"
-                        disabled={busyLaunch || busyInstall || !activeBundle.effectiveInstallDir}
-                        title={
-                          !activeBundle.effectiveInstallDir
-                            ? "Set Game Path below before launching"
-                            : "Launch game and inject UEVR"
-                        }
-                        onClick={handleLaunchVR}
-                      >
-                        {busyLaunch ? "LAUNCHING..." : "LAUNCH IN VR"}
-                      </button>
-                    )}
+                    {(() => {
+                      const hasGamePath = Boolean(activeBundle.effectiveInstallDir);
+                      const hasUevr = activeBundle.uevrReady;
+                      const hasMod = activeBundle.modStatus.profileExists;
+                      const isRunningUninjected =
+                        activeBundle.processRunning && !activeBundle.processInjected;
+
+                      const missing: string[] = [];
+                      if (!isRunningUninjected && !hasGamePath) missing.push("Game Path");
+                      if (!hasUevr) missing.push("UEVR runtime");
+                      if (!hasMod) missing.push("VR Mod profile");
+
+                      const canProceed = missing.length === 0;
+                      const missingHint =
+                        missing.length > 0 ? `Requires ${missing.join(" & ")}` : null;
+
+                      return (
+                        <div className="hero-launch-stack">
+                          {isRunningUninjected ? (
+                            <button
+                              className="btn-launch-vr"
+                              disabled={busyLaunch || busyInstall || !canProceed}
+                              title={
+                                missingHint
+                                  ? `${missingHint} before injecting`
+                                  : "Inject UEVR into the running game"
+                              }
+                              onClick={handleInjectRunning}
+                            >
+                              {busyLaunch ? "INJECTING..." : "INJECT UEVR"}
+                            </button>
+                          ) : (
+                            <button
+                              className="btn-launch-vr"
+                              disabled={busyLaunch || busyInstall || !canProceed}
+                              title={
+                                missingHint
+                                  ? `${missingHint} before launching`
+                                  : "Launch game and inject UEVR"
+                              }
+                              onClick={handleLaunchVR}
+                            >
+                              {busyLaunch ? "LAUNCHING..." : "LAUNCH IN VR"}
+                            </button>
+                          )}
+                          {missingHint && (
+                            <span className="hero-launch-hint">{missingHint}</span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </section>
               );

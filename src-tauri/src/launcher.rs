@@ -3,7 +3,10 @@ use crate::injector::{
     call_remote_export_no_args, focus_window, inject_dll, probe_target_process,
     set_requested_runtime_in_config,
 };
-use crate::releases::{find_uevr_backend_dir, uevr_version_dir};
+use crate::releases::{
+    check_uevr_dlls_healthy_for_runtime, find_uevr_backend_dir, is_valid_mod_profile,
+    uevr_version_dir,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,28 +37,56 @@ fn resolve_uevr_dir(
     user_settings: &UserGameSettings,
     custom_uevr_dir: Option<&str>,
 ) -> Result<PathBuf, String> {
+    let runtime_choice = user_settings
+        .selected_runtime
+        .as_deref()
+        .unwrap_or(&game.default_runtime);
+
     if let Some(tag) = user_settings
         .selected_uevr_tag
         .as_deref()
         .or(game.recommended_uevr_tag.as_deref())
     {
         let dir = uevr_version_dir(tag)?;
-        if let Some(backend_dir) = find_uevr_backend_dir(&dir) {
-            return Ok(backend_dir);
+        if check_uevr_dlls_healthy_for_runtime(&dir, runtime_choice) {
+            if let Some(backend_dir) = find_uevr_backend_dir(&dir) {
+                return Ok(backend_dir);
+            }
         }
     }
 
     if let Some(custom) = custom_uevr_dir {
         let p = PathBuf::from(custom);
-        if let Some(backend_dir) = find_uevr_backend_dir(&p) {
-            return Ok(backend_dir);
+        if check_uevr_dlls_healthy_for_runtime(&p, runtime_choice) {
+            if let Some(backend_dir) = find_uevr_backend_dir(&p) {
+                return Ok(backend_dir);
+            }
         }
     }
 
     Err(
-        "No UEVR version is installed yet. Please download the recommended UEVR build first."
+        "No valid UEVR runtime is installed for the selected build/runtime. Download UEVR first."
             .to_string(),
     )
+}
+
+pub fn is_uevr_ready_for_game(
+    game: &GameDefinition,
+    user_settings: &UserGameSettings,
+    custom_uevr_dir: Option<&str>,
+) -> bool {
+    resolve_uevr_dir(game, user_settings, custom_uevr_dir).is_ok()
+}
+
+fn ensure_mod_profile_installed(game: &GameDefinition) -> Result<(), String> {
+    let profile_dir = unreal_vr_mod_dir()?.join(&game.profile_folder_name);
+    if !is_valid_mod_profile(&profile_dir) {
+        return Err(format!(
+            "No valid VR mod profile is installed for {}. Download or import a mod profile first.",
+            game.name
+        ));
+    }
+    Ok(())
 }
 
 pub fn perform_injection(
@@ -142,6 +173,7 @@ pub async fn launch_and_inject_game(
     custom_uevr_dir: Option<String>,
 ) -> Result<u32, String> {
     let uevr_dir = resolve_uevr_dir(&game, &user_settings, custom_uevr_dir.as_deref())?;
+    ensure_mod_profile_installed(&game)?;
 
     // Check if the game is already running
     if let Some(proc_info) = probe_target_process(&game.target_process_name) {
@@ -296,6 +328,7 @@ pub fn inject_into_running_game(
     custom_uevr_dir: Option<&str>,
 ) -> Result<u32, String> {
     let uevr_dir = resolve_uevr_dir(game, user_settings, custom_uevr_dir)?;
+    ensure_mod_profile_installed(game)?;
     let Some(proc_info) = probe_target_process(&game.target_process_name) else {
         return Err(format!(
             "{} is not currently running.",

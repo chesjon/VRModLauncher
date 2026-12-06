@@ -122,6 +122,19 @@ pub fn check_uevr_dlls_healthy(dir: &Path) -> bool {
     }
 }
 
+pub fn check_uevr_dlls_healthy_for_runtime(dir: &Path, runtime: &str) -> bool {
+    let runtime_dll = if runtime.eq_ignore_ascii_case("openvr") {
+        "openvr_api.dll"
+    } else {
+        "openxr_loader.dll"
+    };
+    if let Some(actual) = find_uevr_backend_dir(dir) {
+        actual.join("UEVRBackend.dll").exists() && actual.join(runtime_dll).exists()
+    } else {
+        false
+    }
+}
+
 fn format_uevr_display_name(tag: &str, channel: &str, published_at: &str) -> String {
     let date = published_at.split('T').next().unwrap_or("");
     if channel == "nightly" {
@@ -518,9 +531,26 @@ struct VersionMarker {
     installed_at: String,
 }
 
+fn dir_has_entries(dir: &Path) -> bool {
+    dir.is_dir()
+        && fs::read_dir(dir)
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(false)
+}
+
+pub fn is_valid_mod_profile(profile_dir: &Path) -> bool {
+    if !profile_dir.is_dir() {
+        return false;
+    }
+    profile_dir.join(".vrlauncher-version.json").is_file()
+        || profile_dir.join("ProfileMeta.json").is_file()
+        || dir_has_entries(&profile_dir.join("scripts"))
+        || dir_has_entries(&profile_dir.join("plugins"))
+}
+
 pub fn get_installed_mod_status(game: &GameDefinition) -> Result<InstalledModStatus, String> {
     let profile_dir = unreal_vr_mod_dir()?.join(&game.profile_folder_name);
-    let profile_exists = profile_dir.exists();
+    let profile_exists = is_valid_mod_profile(&profile_dir);
 
     if !profile_exists {
         return Ok(InstalledModStatus {

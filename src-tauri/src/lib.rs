@@ -27,6 +27,7 @@ pub struct GameStatusBundle {
     pub effective_install_dir: Option<String>,
     pub settings: UserGameSettings,
     pub mod_status: InstalledModStatus,
+    pub uevr_ready: bool,
     pub process_running: bool,
     pub process_pid: Option<u32>,
     pub process_injected: bool,
@@ -55,6 +56,8 @@ fn get_app_state() -> Result<(Vec<GameStatusBundle>, AppSettings, bool), String>
             .or_else(|| detected.clone());
 
         let mod_status = get_installed_mod_status(&game)?;
+        let uevr_ready =
+            launcher::is_uevr_ready_for_game(&game, &user_cfg, settings.custom_uevr_dir.as_deref());
         let proc_probe = injector::probe_target_process(&game.target_process_name);
 
         bundles.push(GameStatusBundle {
@@ -63,6 +66,7 @@ fn get_app_state() -> Result<(Vec<GameStatusBundle>, AppSettings, bool), String>
             effective_install_dir: effective,
             settings: user_cfg,
             mod_status,
+            uevr_ready,
             process_running: proc_probe.is_some(),
             process_pid: proc_probe.as_ref().map(|p| p.pid),
             process_injected: proc_probe.as_ref().map(|p| p.already_injected).unwrap_or(false),

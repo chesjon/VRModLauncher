@@ -47,6 +47,7 @@ export interface GameStatusBundle {
   effectiveInstallDir: string | null;
   settings: UserGameSettings;
   modStatus: InstalledModStatus;
+  uevrReady: boolean;
   processRunning: boolean;
   processPid: number | null;
   processInjected: boolean;

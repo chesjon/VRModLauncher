@@ -442,6 +442,20 @@ select {
   flex-shrink: 0;
 }
 
+.hero-launch-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.hero-launch-hint {
+  font-size: 11.5px;
+  color: rgba(251, 191, 36, 0.92);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+  text-align: right;
+}
+
 .btn-launch-vr {
   display: inline-flex;
   align-items: center;
