@@ -13,12 +13,12 @@ export interface GameVisualMeta {
 export const GAME_ART: Record<string, GameVisualMeta> = {
   "insurgency-sandstorm": {
     cover: insurgencyCover,
-    bannerPosition: "center 22%",
+    bannerPosition: "center 26%",
     tileLines: ["INSURGENCY:", "SANDSTORM"],
   },
   "ready-or-not": {
     cover: readyOrNotCover,
-    bannerPosition: "center 20%",
+    bannerPosition: "center 26%",
   },
   "species-unknown": {
     cover: speciesCover,

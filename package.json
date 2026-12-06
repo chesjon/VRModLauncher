@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:release": "powershell -ExecutionPolicy Bypass -File scripts/build.ps1",
+    "release": "powershell -ExecutionPolicy Bypass -File scripts/release.ps1",
     "preview": "vite preview",
     "tauri": "tauri"
   },
