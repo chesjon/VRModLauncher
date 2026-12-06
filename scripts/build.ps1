@@ -159,7 +159,7 @@ try {
         $msiPath = Join-Path $bundlePath "msi"
 
         if (Test-Path $nsisPath) {
-            Get-ChildItem -Path $nsisPath -Filter "*.exe" -File | ForEach-Object {
+            Get-ChildItem -Path $nsisPath -Filter "*_${version}_*.exe" -File | ForEach-Object {
                 $dest = Join-Path $OutputDir $_.Name
                 Copy-Item -Path $_.FullName -Destination $dest -Force
                 $stagedFiles.Add($dest)
@@ -167,7 +167,7 @@ try {
         }
 
         if (Test-Path $msiPath) {
-            Get-ChildItem -Path $msiPath -Filter "*.msi" -File | ForEach-Object {
+            Get-ChildItem -Path $msiPath -Filter "*_${version}_*.msi" -File | ForEach-Object {
                 $dest = Join-Path $OutputDir $_.Name
                 Copy-Item -Path $_.FullName -Destination $dest -Force
                 $stagedFiles.Add($dest)
