@@ -1,0 +1,98 @@
+export interface GameDefinition {
+  id: string;
+  name: string;
+  subtitle: string;
+  steamAppId: number | null;
+  steamFolderName: string | null;
+  launchExeRelative: string;
+  launchArgs: string[];
+  targetProcessName: string;
+  profileFolderName: string;
+  modGithubRepo: string | null;
+  recommendedUevrTag: string | null;
+  recommendedUevrLabel: string | null;
+  nullifyVrPlugins: boolean;
+  defaultRuntime: string;
+  injectDelayMs: number;
+  preservedProfileFiles: string[];
+  notes: string | null;
+}
+
+export interface UserGameSettings {
+  installDirOverride: string | null;
+  selectedRuntime: string | null;
+  selectedUevrTag: string | null;
+  customLaunchArgs: string | null;
+  injectDelayMs: number | null;
+  nullifyVrPlugins: boolean | null;
+  focusGameOnInject: boolean | null;
+}
+
+export interface AppSettings {
+  games: Record<string, UserGameSettings>;
+  customUevrDir: string | null;
+}
+
+export interface InstalledModStatus {
+  profileDir: string;
+  profileExists: boolean;
+  installedVersion: string | null;
+  source: string | null;
+  installedAt: string | null;
+}
+
+export interface GameStatusBundle {
+  game: GameDefinition;
+  detectedInstallDir: string | null;
+  effectiveInstallDir: string | null;
+  settings: UserGameSettings;
+  modStatus: InstalledModStatus;
+  processRunning: boolean;
+  processPid: number | null;
+  processInjected: boolean;
+}
+
+export interface UevrReleaseInfo {
+  tag: string;
+  displayName: string;
+  channel: "nightly" | "stable";
+  publishedAt: string;
+  downloadUrl: string;
+  sha256Url: string | null;
+  sizeBytes: number;
+  installed: boolean;
+  dllsHealthy: boolean;
+  installDir: string | null;
+}
+
+export interface ModReleaseInfo {
+  tag: string;
+  name: string;
+  body: string;
+  publishedAt: string;
+  downloadUrl: string;
+  assetName: string;
+  sizeBytes: number;
+  prerelease: boolean;
+}
+
+export interface DownloadProgress {
+  id: string;
+  label: string;
+  downloaded: number;
+  total: number | null;
+  stage: "downloading" | "verifying" | "extracting" | "done" | "error";
+}
+
+export interface LaunchEvent {
+  stage: string;
+  message: string;
+  pid: number | null;
+}
+
+export interface UevrConnectionState {
+  connected: boolean;
+  pid: number;
+  gamePath: string;
+  commandThreadId: number;
+}

@@ -1,0 +1,736 @@
+use crate::catalog::{uevr_root_dir, unreal_vr_mod_dir, GameDefinition};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub id: String,
+    pub label: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub stage: String, // "downloading" | "verifying" | "extracting" | "done" | "error"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UevrReleaseInfo {
+    pub tag: String,
+    pub display_name: String,
+    pub channel: String, // "nightly" | "stable"
+    pub published_at: String,
+    pub download_url: String,
+    pub sha256_url: Option<String>,
+    pub size_bytes: u64,
+    pub installed: bool,
+    pub dlls_healthy: bool,
+    pub install_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModReleaseInfo {
+    pub tag: String,
+    pub name: String,
+    pub body: String,
+    pub published_at: String,
+    pub download_url: String,
+    pub asset_name: String,
+    pub size_bytes: u64,
+    pub prerelease: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledModStatus {
+    pub profile_dir: String,
+    pub profile_exists: bool,
+    pub installed_version: Option<String>,
+    pub source: Option<String>, // "github" | "local" | "existing"
+    pub installed_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    name: Option<String>,
+    body: Option<String>,
+    published_at: Option<String>,
+    prerelease: bool,
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhAsset {
+    name: String,
+    size: u64,
+    browser_download_url: String,
+}
+
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent("VRLauncher/0.1.0")
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))
+}
+
+pub fn sanitize_tag(tag: &str) -> String {
+    tag.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn uevr_version_dir(tag: &str) -> Result<PathBuf, String> {
+    Ok(uevr_root_dir()?.join(sanitize_tag(tag)))
+}
+
+pub fn find_uevr_backend_dir(base_dir: &Path) -> Option<PathBuf> {
+    if base_dir.join("UEVRBackend.dll").exists() {
+        return Some(base_dir.to_path_buf());
+    }
+    // Some zips nest inside a single subfolder
+    if let Ok(entries) = fs::read_dir(base_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("UEVRBackend.dll").exists() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+pub fn check_uevr_dlls_healthy(dir: &Path) -> bool {
+    if let Some(actual) = find_uevr_backend_dir(dir) {
+        actual.join("UEVRBackend.dll").exists()
+            && (actual.join("openxr_loader.dll").exists()
+                || actual.join("openvr_api.dll").exists())
+    } else {
+        false
+    }
+}
+
+fn format_uevr_display_name(tag: &str, channel: &str, published_at: &str) -> String {
+    let date = published_at.split('T').next().unwrap_or("");
+    if channel == "nightly" {
+        // e.g. nightly-01143-4ee5c6b6162... -> Nightly #01143 (4ee5c6b) - 2026-08-30
+        let parts: Vec<&str> = tag.split('-').collect();
+        if parts.len() >= 3 {
+            let num = parts[1];
+            let hash = &parts[2][..parts[2].len().min(7)];
+            return format!("Nightly #{num} ({hash}) • {date}");
+        }
+        format!("{tag} • {date}")
+    } else {
+        format!("Stable v{tag} • {date}")
+    }
+}
+
+pub async fn fetch_uevr_releases() -> Result<Vec<UevrReleaseInfo>, String> {
+    let client = http_client()?;
+    let mut results = Vec::new();
+
+    // Fetch nightlies (latest 15)
+    let nightly_url = "https://api.github.com/repos/praydog/UEVR-nightly/releases?per_page=15";
+    if let Ok(resp) = client.get(nightly_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(releases) = resp.json::<Vec<GhRelease>>().await {
+                for r in releases {
+                    let zip_asset = r
+                        .assets
+                        .iter()
+                        .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"));
+                    let sha_asset = r
+                        .assets
+                        .iter()
+                        .find(|a| a.name.to_ascii_lowercase().ends_with(".sha256"));
+                    if let Some(zip) = zip_asset {
+                        let published = r.published_at.unwrap_or_default();
+                        let dir = uevr_version_dir(&r.tag_name).ok();
+                        let installed = dir.as_ref().map(|d| d.exists()).unwrap_or(false);
+                        let healthy = dir
+                            .as_ref()
+                            .map(|d| check_uevr_dlls_healthy(d))
+                            .unwrap_or(false);
+                        results.push(UevrReleaseInfo {
+                            display_name: format_uevr_display_name(
+                                &r.tag_name,
+                                "nightly",
+                                &published,
+                            ),
+                            tag: r.tag_name,
+                            channel: "nightly".to_string(),
+                            published_at: published,
+                            download_url: zip.browser_download_url.clone(),
+                            sha256_url: sha_asset.map(|s| s.browser_download_url.clone()),
+                            size_bytes: zip.size,
+                            installed,
+                            dlls_healthy: healthy,
+                            install_dir: if installed {
+                                dir.map(|d| d.to_string_lossy().to_string())
+                            } else {
+                                None
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Fetch stable releases (latest 5)
+    let stable_url = "https://api.github.com/repos/praydog/UEVR/releases?per_page=5";
+    if let Ok(resp) = client.get(stable_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(releases) = resp.json::<Vec<GhRelease>>().await {
+                for r in releases {
+                    let zip_asset = r
+                        .assets
+                        .iter()
+                        .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"));
+                    let sha_asset = r
+                        .assets
+                        .iter()
+                        .find(|a| a.name.to_ascii_lowercase().ends_with(".sha256"));
+                    if let Some(zip) = zip_asset {
+                        let published = r.published_at.unwrap_or_default();
+                        let dir = uevr_version_dir(&r.tag_name).ok();
+                        let installed = dir.as_ref().map(|d| d.exists()).unwrap_or(false);
+                        let healthy = dir
+                            .as_ref()
+                            .map(|d| check_uevr_dlls_healthy(d))
+                            .unwrap_or(false);
+                        results.push(UevrReleaseInfo {
+                            display_name: format_uevr_display_name(
+                                &r.tag_name,
+                                "stable",
+                                &published,
+                            ),
+                            tag: r.tag_name,
+                            channel: "stable".to_string(),
+                            published_at: published,
+                            download_url: zip.browser_download_url.clone(),
+                            sha256_url: sha_asset.map(|s| s.browser_download_url.clone()),
+                            size_bytes: zip.size,
+                            installed,
+                            dlls_healthy: healthy,
+                            install_dir: if installed {
+                                dir.map(|d| d.to_string_lossy().to_string())
+                            } else {
+                                None
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if results.is_empty() {
+        return Err(
+            "Could not fetch UEVR releases from GitHub (rate limited or offline).".to_string(),
+        );
+    }
+
+    Ok(results)
+}
+
+pub fn list_installed_uevr_versions() -> Result<Vec<UevrReleaseInfo>, String> {
+    let root = uevr_root_dir()?;
+    let mut installed = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let tag = entry.file_name().to_string_lossy().to_string();
+                let channel = if tag.starts_with("nightly") {
+                    "nightly"
+                } else {
+                    "stable"
+                };
+                let healthy = check_uevr_dlls_healthy(&path);
+                installed.push(UevrReleaseInfo {
+                    display_name: format_uevr_display_name(&tag, channel, ""),
+                    tag,
+                    channel: channel.to_string(),
+                    published_at: String::new(),
+                    download_url: String::new(),
+                    sha256_url: None,
+                    size_bytes: 0,
+                    installed: true,
+                    dlls_healthy: healthy,
+                    install_dir: Some(path.to_string_lossy().to_string()),
+                });
+            }
+        }
+    }
+
+    Ok(installed)
+}
+
+async fn download_to_file(
+    app: &AppHandle,
+    id: &str,
+    label: &str,
+    url: &str,
+    dest_path: &Path,
+) -> Result<String, String> {
+    let client = http_client()?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Download request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download failed with HTTP {}", resp.status()));
+    }
+
+    let total = resp.content_length();
+    let mut file = File::create(dest_path)
+        .map_err(|e| format!("Failed to create temporary file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    let mut last_emit = std::time::Instant::now();
+
+    let _ = app.emit(
+        "download-progress",
+        DownloadProgress {
+            id: id.to_string(),
+            label: label.to_string(),
+            downloaded: 0,
+            total,
+            stage: "downloading".to_string(),
+        },
+    );
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("Error while reading download stream: {e}"))?;
+        file.write_all(&chunk)
+            .map_err(|e| format!("Error writing to disk: {e}"))?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+
+        if last_emit.elapsed().as_millis() >= 80 {
+            let _ = app.emit(
+                "download-progress",
+                DownloadProgress {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    downloaded,
+                    total,
+                    stage: "downloading".to_string(),
+                },
+            );
+            last_emit = std::time::Instant::now();
+        }
+    }
+
+    file.flush().map_err(|e| format!("Failed to flush file: {e}"))?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub async fn download_and_install_uevr(
+    app: &AppHandle,
+    tag: &str,
+    download_url: &str,
+    sha256_url: Option<&str>,
+) -> Result<String, String> {
+    let target_dir = uevr_version_dir(tag)?;
+    let temp_zip = uevr_root_dir()?.join(format!("{}.zip.tmp", sanitize_tag(tag)));
+
+    let actual_sha = download_to_file(
+        app,
+        &format!("uevr:{tag}"),
+        &format!("UEVR {tag}"),
+        download_url,
+        &temp_zip,
+    )
+    .await?;
+
+    // Verify SHA-256 if provided
+    if let Some(sha_url) = sha256_url {
+        let _ = app.emit(
+            "download-progress",
+            DownloadProgress {
+                id: format!("uevr:{tag}"),
+                label: format!("UEVR {tag}"),
+                downloaded: 0,
+                total: None,
+                stage: "verifying".to_string(),
+            },
+        );
+        let client = http_client()?;
+        if let Ok(resp) = client.get(sha_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    let expected = text
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !expected.is_empty() && expected != actual_sha.to_ascii_lowercase() {
+                        let _ = fs::remove_file(&temp_zip);
+                        return Err(format!(
+                            "SHA-256 verification failed! Expected {expected}, got {actual_sha}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Extract
+    let _ = app.emit(
+        "download-progress",
+        DownloadProgress {
+            id: format!("uevr:{tag}"),
+            label: format!("UEVR {tag}"),
+            downloaded: 0,
+            total: None,
+            stage: "extracting".to_string(),
+        },
+    );
+
+    if target_dir.exists() {
+        let _ = fs::remove_dir_all(&target_dir);
+    }
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Failed to create UEVR target dir: {e}"))?;
+
+    extract_zip_plain(&temp_zip, &target_dir)?;
+    let _ = fs::remove_file(&temp_zip);
+
+    if !check_uevr_dlls_healthy(&target_dir) {
+        return Err(
+            "UEVR extracted, but UEVRBackend.dll is missing! Windows Defender may have quarantined it — add an exclusion for the VRLauncher folder."
+                .to_string(),
+        );
+    }
+
+    let _ = app.emit(
+        "download-progress",
+        DownloadProgress {
+            id: format!("uevr:{tag}"),
+            label: format!("UEVR {tag}"),
+            downloaded: 0,
+            total: None,
+            stage: "done".to_string(),
+        },
+    );
+
+    Ok(target_dir.to_string_lossy().to_string())
+}
+
+fn extract_zip_plain(zip_path: &Path, target_dir: &Path) -> Result<(), String> {
+    let file = File::open(zip_path).map_err(|e| format!("Failed to open zip: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip archive: {e}"))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read zip entry: {e}"))?;
+        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out_path = target_dir.join(rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| format!("Failed to create directory: {e}"))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create parent dir: {e}"))?;
+            }
+            let mut out_file = File::create(&out_path)
+                .map_err(|e| format!("Failed to create extracted file: {e}"))?;
+            io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("Failed to write extracted file: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn fetch_mod_releases(repo: &str) -> Result<Vec<ModReleaseInfo>, String> {
+    let client = http_client()?;
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=25");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach GitHub: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub returned HTTP {} for repo {repo}",
+            resp.status()
+        ));
+    }
+
+    let releases: Vec<GhRelease> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse GitHub releases JSON: {e}"))?;
+
+    let mut out = Vec::new();
+    for r in releases {
+        if let Some(zip_asset) = r
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+        {
+            out.push(ModReleaseInfo {
+                tag: r.tag_name.clone(),
+                name: r.name.unwrap_or_else(|| r.tag_name.clone()),
+                body: r.body.unwrap_or_default(),
+                published_at: r.published_at.unwrap_or_default(),
+                download_url: zip_asset.browser_download_url.clone(),
+                asset_name: zip_asset.name.clone(),
+                size_bytes: zip_asset.size,
+                prerelease: r.prerelease,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionMarker {
+    version: String,
+    source: String,
+    installed_at: String,
+}
+
+pub fn get_installed_mod_status(game: &GameDefinition) -> Result<InstalledModStatus, String> {
+    let profile_dir = unreal_vr_mod_dir()?.join(&game.profile_folder_name);
+    let profile_exists = profile_dir.exists();
+
+    if !profile_exists {
+        return Ok(InstalledModStatus {
+            profile_dir: profile_dir.to_string_lossy().to_string(),
+            profile_exists: false,
+            installed_version: None,
+            source: None,
+            installed_at: None,
+        });
+    }
+
+    let marker_path = profile_dir.join(".vrlauncher-version.json");
+    if let Ok(raw) = fs::read_to_string(&marker_path) {
+        if let Ok(marker) = serde_json::from_str::<VersionMarker>(&raw) {
+            return Ok(InstalledModStatus {
+                profile_dir: profile_dir.to_string_lossy().to_string(),
+                profile_exists: true,
+                installed_version: Some(marker.version),
+                source: Some(marker.source),
+                installed_at: Some(marker.installed_at),
+            });
+        }
+    }
+
+    // Fallback: read UEVR ProfileMeta.json remarks if present
+    let meta_path = profile_dir.join("ProfileMeta.json");
+    let mut detected_ver = None;
+    if let Ok(raw) = fs::read_to_string(&meta_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(remarks) = val.get("remarks").and_then(|v| v.as_str()) {
+                if !remarks.trim().is_empty() {
+                    detected_ver = Some(remarks.trim().to_string());
+                }
+            }
+        }
+    }
+
+    Ok(InstalledModStatus {
+        profile_dir: profile_dir.to_string_lossy().to_string(),
+        profile_exists: true,
+        installed_version: detected_ver.or_else(|| Some("Existing profile".to_string())),
+        source: Some("existing".to_string()),
+        installed_at: None,
+    })
+}
+
+pub async fn download_and_install_mod(
+    app: &AppHandle,
+    game: &GameDefinition,
+    version_label: &str,
+    download_url: &str,
+) -> Result<InstalledModStatus, String> {
+    let temp_zip = crate::catalog::app_data_dir()?.join(format!(
+        "mod-{}-{}.zip.tmp",
+        sanitize_tag(&game.id),
+        sanitize_tag(version_label)
+    ));
+
+    download_to_file(
+        app,
+        &format!("mod:{}", game.id),
+        &format!("{} {}", game.name, version_label),
+        download_url,
+        &temp_zip,
+    )
+    .await?;
+
+    let _ = app.emit(
+        "download-progress",
+        DownloadProgress {
+            id: format!("mod:{}", game.id),
+            label: format!("{} {}", game.name, version_label),
+            downloaded: 0,
+            total: None,
+            stage: "extracting".to_string(),
+        },
+    );
+
+    let res = install_mod_from_zip_path(game, &temp_zip, version_label, "github");
+    let _ = fs::remove_file(&temp_zip);
+
+    let status = res?;
+    let _ = app.emit(
+        "download-progress",
+        DownloadProgress {
+            id: format!("mod:{}", game.id),
+            label: format!("{} {}", game.name, version_label),
+            downloaded: 0,
+            total: None,
+            stage: "done".to_string(),
+        },
+    );
+    Ok(status)
+}
+
+pub fn install_mod_from_zip_path(
+    game: &GameDefinition,
+    zip_path: &Path,
+    version_label: &str,
+    source: &str,
+) -> Result<InstalledModStatus, String> {
+    let profile_dir = unreal_vr_mod_dir()?.join(&game.profile_folder_name);
+    fs::create_dir_all(&profile_dir)
+        .map_err(|e| format!("Failed to create profile directory: {e}"))?;
+
+    // Back up preserved files (e.g. data/insurgency-config.json) in memory
+    let mut preserved: HashMap<String, Vec<u8>> = HashMap::new();
+    for rel in &game.preserved_profile_files {
+        let full = profile_dir.join(rel);
+        if full.exists() {
+            if let Ok(bytes) = fs::read(&full) {
+                preserved.insert(rel.clone(), bytes);
+            }
+        }
+    }
+
+    let file = File::open(zip_path).map_err(|e| format!("Failed to open mod zip: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Invalid mod zip archive: {e}"))?;
+
+    // Detect if all entries share a single top-level folder matching the profile folder name
+    // (or any single wrapper folder containing config.txt / plugins / scripts)
+    let strip_prefix: Option<String> = {
+        let mut top_dirs = std::collections::HashSet::new();
+        let mut has_root_file = false;
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i) {
+                if let Some(p) = entry.enclosed_name() {
+                    let mut comps = p.components();
+                    if let Some(first) = comps.next() {
+                        if comps.next().is_some() || entry.is_dir() {
+                            top_dirs.insert(first.as_os_str().to_string_lossy().to_string());
+                        } else {
+                            has_root_file = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !has_root_file && top_dirs.len() == 1 {
+            let only = top_dirs.into_iter().next().unwrap();
+            let lower = only.to_ascii_lowercase();
+            let expected = game.profile_folder_name.to_ascii_lowercase();
+            // Strip if it matches profile folder or is clearly a wrapper (not plugins/scripts/data/uobjecthook)
+            if lower == expected
+                || (!matches!(
+                    lower.as_str(),
+                    "plugins" | "scripts" | "data" | "uobjecthook" | "upscale" | "shader_overrides"
+                ))
+            {
+                Some(only)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read mod zip entry: {e}"))?;
+        let Some(raw_rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+
+        let rel_path = if let Some(ref prefix) = strip_prefix {
+            match raw_rel.strip_prefix(prefix) {
+                Ok(stripped) if !stripped.as_os_str().is_empty() => stripped.to_path_buf(),
+                _ => continue,
+            }
+        } else {
+            raw_rel
+        };
+
+        let out_path = profile_dir.join(&rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| format!("Failed to create dir: {e}"))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create parent dir: {e}"))?;
+            }
+            let mut out_file = File::create(&out_path)
+                .map_err(|e| format!("Failed to write {}: {e}", out_path.display()))?;
+            io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("Failed to extract {}: {e}", out_path.display()))?;
+        }
+    }
+
+    // Restore preserved user config files
+    for (rel, bytes) in preserved {
+        let full = profile_dir.join(&rel);
+        if let Some(parent) = full.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&full, bytes);
+    }
+
+    // Write version marker
+    let marker = VersionMarker {
+        version: version_label.to_string(),
+        source: source.to_string(),
+        installed_at: format!("{:?}", std::time::SystemTime::now()),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&marker) {
+        let _ = fs::write(profile_dir.join(".vrlauncher-version.json"), json);
+    }
+
+    get_installed_mod_status(game)
+}

@@ -1,0 +1,187 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameDefinition {
+    pub id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub steam_app_id: Option<u32>,
+    pub steam_folder_name: Option<String>,
+    /// Executable relative to the game's install directory (e.g. "Insurgency.exe")
+    pub launch_exe_relative: String,
+    /// Default launch arguments (e.g. ["-eac-nop-loaded"])
+    pub launch_args: Vec<String>,
+    /// Actual Unreal Engine shipping process name to watch & inject into
+    pub target_process_name: String,
+    /// Profile folder name under %APPDATA%\UnrealVRMod\
+    pub profile_folder_name: String,
+    /// GitHub repo ("owner/repo") hosting mod release zips
+    pub mod_github_repo: Option<String>,
+    /// Recommended UEVR release tag (from praydog/UEVR-nightly or praydog/UEVR)
+    pub recommended_uevr_tag: Option<String>,
+    pub recommended_uevr_label: Option<String>,
+    pub nullify_vr_plugins: bool,
+    /// "openxr" or "openvr"
+    pub default_runtime: String,
+    pub inject_delay_ms: u64,
+    /// Relative paths inside the profile folder to preserve when updating/switching mod versions
+    pub preserved_profile_files: Vec<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UserGameSettings {
+    pub install_dir_override: Option<String>,
+    pub selected_runtime: Option<String>,
+    pub selected_uevr_tag: Option<String>,
+    pub custom_launch_args: Option<String>,
+    pub inject_delay_ms: Option<u64>,
+    pub nullify_vr_plugins: Option<bool>,
+    pub focus_game_on_inject: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub games: HashMap<String, UserGameSettings>,
+    pub custom_uevr_dir: Option<String>,
+}
+
+pub fn app_data_dir() -> Result<PathBuf, String> {
+    let base = dirs::data_local_dir().ok_or("Could not locate LocalAppData directory")?;
+    let dir = base.join("VRLauncher");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create app data dir: {e}"))?;
+    Ok(dir)
+}
+
+pub fn uevr_root_dir() -> Result<PathBuf, String> {
+    let dir = app_data_dir()?.join("uevr");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create UEVR cache dir: {e}"))?;
+    Ok(dir)
+}
+
+pub fn unreal_vr_mod_dir() -> Result<PathBuf, String> {
+    let base = dirs::config_dir().ok_or("Could not locate Roaming AppData directory")?;
+    let dir = base.join("UnrealVRMod");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create UnrealVRMod dir: {e}"))?;
+    Ok(dir)
+}
+
+pub fn default_games() -> Vec<GameDefinition> {
+    vec![
+        GameDefinition {
+            id: "insurgency-sandstorm".to_string(),
+            name: "Insurgency: Sandstorm".to_string(),
+            subtitle: "Tactical FPS • 6DOF UEVR Mod".to_string(),
+            steam_app_id: Some(581320),
+            steam_folder_name: Some("sandstorm".to_string()),
+            launch_exe_relative: "Insurgency/Binaries/Win64/InsurgencyClient-Win64-Shipping.exe"
+                .to_string(),
+            launch_args: vec!["-eac-nop-loaded".to_string()],
+            target_process_name: "InsurgencyClient-Win64-Shipping.exe".to_string(),
+            profile_folder_name: "InsurgencyClient-Win64-Shipping".to_string(),
+            mod_github_repo: Some("chesjon/InsurgencySandstormVR".to_string()),
+            recommended_uevr_tag: Some(
+                "nightly-01143-4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d".to_string(),
+            ),
+            recommended_uevr_label: Some("Nightly 4ee5c6b (2026-08-30)".to_string()),
+            nullify_vr_plugins: false,
+            default_runtime: "openxr".to_string(),
+            inject_delay_ms: 2000,
+            preserved_profile_files: vec!["data/insurgency-config.json".to_string()],
+            notes: Some(
+                "Launches with -eac-nop-loaded (EAC bypassed) for Local Play and custom VR servers."
+                    .to_string(),
+            ),
+        },
+        GameDefinition {
+            id: "ready-or-not".to_string(),
+            name: "Ready or Not".to_string(),
+            subtitle: "Tactical SWAT FPS • 6DOF UEVR Mod".to_string(),
+            steam_app_id: Some(1144200),
+            steam_folder_name: Some("Ready Or Not".to_string()),
+            launch_exe_relative: "ReadyOrNot.exe".to_string(),
+            launch_args: vec![],
+            target_process_name: "ReadyOrNotSteam-Win64-Shipping.exe".to_string(),
+            profile_folder_name: "ReadyOrNotSteam-Win64-Shipping".to_string(),
+            mod_github_repo: Some("chesjon/ReadyOrNotVR".to_string()),
+            recommended_uevr_tag: Some(
+                "nightly-01143-4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d".to_string(),
+            ),
+            recommended_uevr_label: Some("Nightly 4ee5c6b".to_string()),
+            nullify_vr_plugins: false,
+            default_runtime: "openxr".to_string(),
+            inject_delay_ms: 2500,
+            preserved_profile_files: vec!["data/readyornot-v2-config.json".to_string()],
+            notes: Some(
+                "Supports DX11 & DX12. Use -dx11 in Launch Arguments if DX12 exhibits headset stutter."
+                    .to_string(),
+            ),
+        },
+        GameDefinition {
+            id: "species-unknown".to_string(),
+            name: "Species: Unknown".to_string(),
+            subtitle: "Co-op Sci-Fi Survival Horror • UEVR Mod".to_string(),
+            steam_app_id: Some(2747330),
+            steam_folder_name: Some("Species Unknown".to_string()),
+            launch_exe_relative: "SpeciesUnknown.exe".to_string(),
+            launch_args: vec![],
+            target_process_name: "SpeciesUnknown-Win64-Shipping.exe".to_string(),
+            profile_folder_name: "SpeciesUnknown-Win64-Shipping".to_string(),
+            mod_github_repo: None,
+            recommended_uevr_tag: Some(
+                "nightly-01143-4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d".to_string(),
+            ),
+            recommended_uevr_label: Some("Nightly 4ee5c6b".to_string()),
+            nullify_vr_plugins: false,
+            default_runtime: "openxr".to_string(),
+            inject_delay_ms: 2500,
+            preserved_profile_files: vec![],
+            notes: Some(
+                "Unreal Engine 5 co-op survival horror. Import a local mod .zip or select a GitHub release when published."
+                    .to_string(),
+            ),
+        },
+    ]
+}
+
+pub fn load_catalog() -> Vec<GameDefinition> {
+    if let Ok(dir) = app_data_dir() {
+        let custom_path = dir.join("games.json");
+        if custom_path.exists() {
+            if let Ok(raw) = fs::read_to_string(&custom_path) {
+                if let Ok(games) = serde_json::from_str::<Vec<GameDefinition>>(&raw) {
+                    if !games.is_empty() {
+                        return games;
+                    }
+                }
+            }
+        }
+    }
+    default_games()
+}
+
+pub fn load_settings() -> AppSettings {
+    if let Ok(dir) = app_data_dir() {
+        let path = dir.join("settings.json");
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+                return parsed;
+            }
+        }
+    }
+    AppSettings::default()
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    let path = app_data_dir()?.join("settings.json");
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("Failed to save settings: {e}"))?;
+    Ok(())
+}
