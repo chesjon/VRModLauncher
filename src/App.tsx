@@ -25,11 +25,20 @@ import type {
   ModReleaseInfo,
   UevrConnectionState,
   UevrReleaseInfo,
+  UevrSource,
   UserGameSettings,
 } from "./types";
 import { getGameVisual } from "./gameArt";
 
 type TopTab = "library" | "settings";
+
+function inferUevrSource(tag: string): UevrSource {
+  return tag.startsWith("joeyhodge-") ? "joeyhodge" : "praydog";
+}
+
+function formatUevrSource(source: UevrSource): string {
+  return source === "joeyhodge" ? "Joey Hodge Fork" : "Praydog";
+}
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
@@ -90,6 +99,9 @@ export default function App() {
   const [busyInstall, setBusyInstall] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [showLog, setShowLog] = useState(false);
+  const [showCustomUevr, setShowCustomUevr] = useState(false);
+  const [showCustomMod, setShowCustomMod] = useState(false);
+  const [uevrFork, setUevrFork] = useState<UevrSource>("praydog");
 
   const [uevrConn, setUevrConn] = useState<UevrConnectionState>({
     connected: false,
@@ -196,6 +208,13 @@ export default function App() {
   useEffect(() => {
     if (activeBundle) {
       loadModList(activeBundle.game.modGithubRepo);
+      const effectiveTag =
+        activeBundle.settings.selectedUevrTag ??
+        activeBundle.game.recommendedUevrTag ??
+        "";
+      setUevrFork(inferUevrSource(effectiveTag));
+      setShowCustomUevr(false);
+      setShowCustomMod(false);
     }
   }, [activeBundle?.game.id, activeBundle?.game.modGithubRepo, loadModList]);
 
@@ -216,6 +235,18 @@ export default function App() {
     }
   };
 
+  const recommendedUevrTag =
+    activeBundle?.game.recommendedUevrTag ?? uevrReleases[0]?.tag ?? "";
+
+  const recommendedUevrRelease = useMemo(
+    () => uevrReleases.find((u) => u.tag === recommendedUevrTag) ?? null,
+    [uevrReleases, recommendedUevrTag]
+  );
+
+  const isUsingRecommendedUevr =
+    !activeBundle?.settings.selectedUevrTag ||
+    activeBundle.settings.selectedUevrTag === activeBundle.game.recommendedUevrTag;
+
   const selectedUevrTag =
     activeBundle?.settings.selectedUevrTag ??
     activeBundle?.game.recommendedUevrTag ??
@@ -225,6 +256,11 @@ export default function App() {
   const selectedUevrRelease = useMemo(
     () => uevrReleases.find((u) => u.tag === selectedUevrTag) ?? null,
     [uevrReleases, selectedUevrTag]
+  );
+
+  const forkUevrReleases = useMemo(
+    () => uevrReleases.filter((u) => u.source === uevrFork),
+    [uevrReleases, uevrFork]
   );
 
   const anyUevrReady = useMemo(
@@ -237,12 +273,19 @@ export default function App() {
     activeBundle?.game.defaultRuntime ??
     "openxr";
 
+  const recommendedModRelease = useMemo(
+    () => modReleases.find((m) => !m.prerelease) ?? modReleases[0] ?? null,
+    [modReleases]
+  );
+
   const selectedModRelease = useMemo(
     () => modReleases.find((m) => m.tag === selectedModTag) ?? null,
     [modReleases, selectedModTag]
   );
 
   const openGamePage = (gameId: string) => {
+    const target = bundles.find((b) => b.game.id === gameId);
+    if (target?.game.disabled) return;
     setErrorBanner(null);
     setLaunchStatus(null);
     setSelectedGameId(gameId);
@@ -254,10 +297,10 @@ export default function App() {
     setActiveTab("library");
   };
 
-  const handleInstallUevr = async (rel: UevrReleaseInfo) => {
+  const handleInstallUevr = async (rel: UevrReleaseInfo, asRecommended = false) => {
     setErrorBanner(null);
     setBusyInstall(true);
-    addLog(`Downloading UEVR ${rel.displayName}...`);
+    addLog(`Downloading UEVR (${formatUevrSource(rel.source)}) ${rel.displayName}...`);
     try {
       await invoke<string>("install_uevr_version", {
         tag: rel.tag,
@@ -267,7 +310,9 @@ export default function App() {
       addLog(`UEVR ${rel.tag} installed and verified!`);
       await loadUevrList();
       if (activeBundle) {
-        await saveGameSettings({ selectedUevrTag: rel.tag });
+        await saveGameSettings({
+          selectedUevrTag: asRecommended ? null : rel.tag,
+        });
       } else {
         await refreshState();
       }
@@ -280,22 +325,115 @@ export default function App() {
     }
   };
 
-  const handleInstallModRelease = async () => {
-    if (!activeBundle || !selectedModRelease) return;
+  const handleUseRecommendedUevr = async () => {
+    if (!activeBundle) return;
+    setUevrFork(inferUevrSource(recommendedUevrTag));
+    await saveGameSettings({ selectedUevrTag: null });
+    addLog("Switched back to recommended UEVR build.");
+  };
+
+  const handleForkChange = async (nextFork: UevrSource) => {
+    setUevrFork(nextFork);
+    const matching = uevrReleases.filter((u) => u.source === nextFork);
+    const preferred = matching.find((u) => u.dllsHealthy) ?? matching[0];
+    if (preferred && activeBundle) {
+      await saveGameSettings({ selectedUevrTag: preferred.tag });
+    }
+  };
+
+  const handleInstallModRelease = async (rel: ModReleaseInfo | null = selectedModRelease) => {
+    if (!activeBundle || !rel) return;
     setErrorBanner(null);
     setBusyInstall(true);
-    addLog(`Installing mod ${selectedModRelease.tag} (${selectedModRelease.assetName})...`);
+    addLog(`Installing mod ${rel.tag} (${rel.assetName})...`);
     try {
       await invoke("install_mod_release", {
         gameId: activeBundle.game.id,
-        versionLabel: selectedModRelease.tag,
-        downloadUrl: selectedModRelease.downloadUrl,
+        versionLabel: rel.tag,
+        downloadUrl: rel.downloadUrl,
       });
-      addLog(`Mod ${selectedModRelease.tag} installed into ${activeBundle.game.profileFolderName}!`);
+      addLog(`Mod ${rel.tag} installed into ${activeBundle.game.profileFolderName}!`);
       await refreshState();
     } catch (e) {
       setErrorBanner(String(e));
       addLog(`Mod install failed: ${e}`);
+    } finally {
+      setBusyInstall(false);
+      setDownloadProg(null);
+    }
+  };
+
+  const handleDownloadRecommendedSetup = async () => {
+    if (!activeBundle) return;
+    const needsUevr = !activeBundle.uevrReady;
+    const needsMod = !activeBundle.modStatus.profileExists;
+    if (!needsUevr && !needsMod) return;
+
+    setErrorBanner(null);
+    setBusyInstall(true);
+    try {
+      if (needsUevr) {
+        let targetUevr = recommendedUevrRelease;
+        if (!targetUevr) {
+          const freshList = await invoke<UevrReleaseInfo[]>("get_uevr_releases");
+          setUevrReleases(freshList);
+          targetUevr =
+            freshList.find((u) => u.tag === activeBundle.game.recommendedUevrTag) ??
+            freshList[0] ??
+            null;
+        }
+        if (!targetUevr || !targetUevr.downloadUrl) {
+          throw new Error("Could not find the recommended UEVR release to download.");
+        }
+        addLog(
+          `Downloading recommended UEVR (${formatUevrSource(targetUevr.source)}): ${targetUevr.displayName}...`
+        );
+        await invoke<string>("install_uevr_version", {
+          tag: targetUevr.tag,
+          downloadUrl: targetUevr.downloadUrl,
+          sha256Url: targetUevr.sha256Url,
+        });
+        addLog(`Recommended UEVR (${targetUevr.tag}) installed!`);
+        // Ensure the game uses the recommended tag
+        const nextSettings: UserGameSettings = {
+          ...activeBundle.settings,
+          selectedUevrTag: null,
+        };
+        await invoke("update_game_settings", {
+          gameId: activeBundle.game.id,
+          gameSettings: nextSettings,
+        });
+        setUevrFork(targetUevr.source);
+      }
+
+      if (needsMod) {
+        let targetMod = recommendedModRelease;
+        if (!targetMod && activeBundle.game.modGithubRepo) {
+          const freshMods = await invoke<ModReleaseInfo[]>("get_mod_releases", {
+            repo: activeBundle.game.modGithubRepo,
+          });
+          setModReleases(freshMods);
+          targetMod = freshMods.find((m) => !m.prerelease) ?? freshMods[0] ?? null;
+          if (targetMod) setSelectedModTag(targetMod.tag);
+        }
+        if (targetMod && targetMod.downloadUrl) {
+          addLog(`Downloading recommended VR mod ${targetMod.tag}...`);
+          await invoke("install_mod_release", {
+            gameId: activeBundle.game.id,
+            versionLabel: targetMod.tag,
+            downloadUrl: targetMod.downloadUrl,
+          });
+          addLog(`VR mod ${targetMod.tag} installed!`);
+        } else if (!needsUevr) {
+          throw new Error("No downloadable VR mod release found. Import a local .zip instead.");
+        }
+      }
+
+      await loadUevrList();
+      await refreshState();
+    } catch (e) {
+      setErrorBanner(String(e));
+      addLog(`Recommended setup failed: ${e}`);
     } finally {
       setBusyInstall(false);
       setDownloadProg(null);
@@ -518,15 +656,19 @@ export default function App() {
             <div className="library-grid">
               {bundles.map((b) => {
                 const art = getGameVisual(b.game.id);
+                const isDisabled = Boolean(b.game.disabled);
                 return (
                   <div
                     key={b.game.id}
-                    className="game-tile"
+                    className={`game-tile ${isDisabled ? "disabled" : ""}`}
                     role="button"
-                    tabIndex={0}
-                    onClick={() => openGamePage(b.game.id)}
+                    aria-disabled={isDisabled}
+                    tabIndex={isDisabled ? -1 : 0}
+                    onClick={() => {
+                      if (!isDisabled) openGamePage(b.game.id);
+                    }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
+                      if (!isDisabled && (e.key === "Enter" || e.key === " ")) {
                         e.preventDefault();
                         openGamePage(b.game.id);
                       }
@@ -545,22 +687,30 @@ export default function App() {
                     {/* Top status badges (only shown when relevant) */}
                     <div className="game-tile-badges">
                       <div>
-                        {b.modStatus.profileExists && b.modStatus.installedVersion && (
-                          <span className="badge badge-teal">
-                            Mod {b.modStatus.installedVersion}
-                          </span>
-                        )}
+                        {!isDisabled &&
+                          b.modStatus.profileExists &&
+                          b.modStatus.installedVersion && (
+                            <span className="badge badge-teal">
+                              Mod {b.modStatus.installedVersion}
+                            </span>
+                          )}
                       </div>
                       <div>
-                        {b.processInjected && (
-                          <span className="badge badge-green">
-                            <span className="status-dot green" /> VR Active
-                          </span>
-                        )}
-                        {b.processRunning && !b.processInjected && (
-                          <span className="badge badge-amber">
-                            <span className="status-dot amber" /> Running
-                          </span>
+                        {isDisabled ? (
+                          <span className="badge badge-neutral">Coming Soon</span>
+                        ) : (
+                          <>
+                            {b.processInjected && (
+                              <span className="badge badge-green">
+                                <span className="status-dot green" /> VR Active
+                              </span>
+                            )}
+                            {b.processRunning && !b.processInjected && (
+                              <span className="badge badge-amber">
+                                <span className="status-dot amber" /> Running
+                              </span>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -577,7 +727,9 @@ export default function App() {
                           b.game.name
                         )}
                       </h2>
-                      <span className="tile-cta">Configure &amp; Launch</span>
+                      <span className={`tile-cta ${isDisabled ? "tile-cta-disabled" : ""}`}>
+                        {isDisabled ? "Disabled" : "Configure & Launch"}
+                      </span>
                     </div>
                   </div>
                 );
@@ -653,6 +805,27 @@ export default function App() {
                       const isRunningUninjected =
                         activeBundle.processRunning && !activeBundle.processInjected;
 
+                      const needsUevr = !hasUevr;
+                      const needsMod = !hasMod;
+                      const canDownloadUevr = Boolean(recommendedUevrRelease?.downloadUrl);
+                      const canDownloadMod = Boolean(recommendedModRelease?.downloadUrl);
+                      const canOneClickSetup =
+                        (needsUevr && canDownloadUevr) || (needsMod && canDownloadMod);
+                      const showSetupBtn = needsUevr || needsMod;
+
+                      let setupBtnLabel = "Download Recommended Setup";
+                      if (busyInstall) {
+                        setupBtnLabel = "Downloading...";
+                      } else if ((loadingUevr || loadingMods) && !canOneClickSetup) {
+                        setupBtnLabel = "Checking Releases...";
+                      } else if (needsUevr && needsMod && canDownloadUevr && canDownloadMod) {
+                        setupBtnLabel = "Download Recommended Setup";
+                      } else if (needsUevr && canDownloadUevr) {
+                        setupBtnLabel = "Download Recommended UEVR";
+                      } else if (needsMod && canDownloadMod) {
+                        setupBtnLabel = "Download Recommended Mod";
+                      }
+
                       const missing: string[] = [];
                       if (!isRunningUninjected && !hasGamePath) missing.push("Game Path");
                       if (!hasUevr) missing.push("UEVR runtime");
@@ -664,33 +837,50 @@ export default function App() {
 
                       return (
                         <div className="hero-launch-stack">
-                          {isRunningUninjected ? (
-                            <button
-                              className="btn-launch-vr"
-                              disabled={busyLaunch || busyInstall || !canProceed}
-                              title={
-                                missingHint
-                                  ? `${missingHint} before injecting`
-                                  : "Inject UEVR into the running game"
-                              }
-                              onClick={handleInjectRunning}
-                            >
-                              {busyLaunch ? "INJECTING..." : "INJECT UEVR"}
-                            </button>
-                          ) : (
-                            <button
-                              className="btn-launch-vr"
-                              disabled={busyLaunch || busyInstall || !canProceed}
-                              title={
-                                missingHint
-                                  ? `${missingHint} before launching`
-                                  : "Launch game and inject UEVR"
-                              }
-                              onClick={handleLaunchVR}
-                            >
-                              {busyLaunch ? "LAUNCHING..." : "LAUNCH IN VR"}
-                            </button>
-                          )}
+                          <div className="hero-action-row">
+                            {showSetupBtn && (
+                              <button
+                                className="btn-setup-vr"
+                                disabled={busyInstall || busyLaunch || !canOneClickSetup}
+                                title={
+                                  canOneClickSetup
+                                    ? "Download the recommended UEVR runtime and VR mod automatically"
+                                    : "Waiting for GitHub release info or manual import"
+                                }
+                                onClick={handleDownloadRecommendedSetup}
+                              >
+                                <Download size={15} />
+                                {setupBtnLabel}
+                              </button>
+                            )}
+                            {isRunningUninjected ? (
+                              <button
+                                className="btn-launch-vr"
+                                disabled={busyLaunch || busyInstall || !canProceed}
+                                title={
+                                  missingHint
+                                    ? `${missingHint} before injecting`
+                                    : "Inject UEVR into the running game"
+                                }
+                                onClick={handleInjectRunning}
+                              >
+                                {busyLaunch ? "INJECTING..." : "INJECT UEVR"}
+                              </button>
+                            ) : (
+                              <button
+                                className="btn-launch-vr"
+                                disabled={busyLaunch || busyInstall || !canProceed}
+                                title={
+                                  missingHint
+                                    ? `${missingHint} before launching`
+                                    : "Launch game and inject UEVR"
+                                }
+                                onClick={handleLaunchVR}
+                              >
+                                {busyLaunch ? "LAUNCHING..." : "LAUNCH IN VR"}
+                              </button>
+                            )}
+                          </div>
                           {missingHint && (
                             <span className="hero-launch-hint">{missingHint}</span>
                           )}
@@ -755,7 +945,7 @@ export default function App() {
                 <div className="card-header">
                   <h2 className="card-title">UEVR &amp; Runtime</h2>
                   <div className="row">
-                    {selectedUevrRelease?.dllsHealthy ? (
+                    {activeBundle.uevrReady ? (
                       <span className="badge badge-green">Ready</span>
                     ) : selectedUevrRelease?.installed ? (
                       <span className="badge badge-red">DLLs Missing</span>
@@ -788,59 +978,123 @@ export default function App() {
                 </div>
 
                 <div className="setting-row">
-                  <span className="setting-label">UEVR Build</span>
-                  <div className="setting-control">
-                    <select
-                      className="select"
-                      value={selectedUevrTag}
-                      onChange={(e) => saveGameSettings({ selectedUevrTag: e.target.value })}
-                    >
-                      {uevrReleases.length === 0 && (
-                        <option value="">
-                          {loadingUevr ? "Loading UEVR builds..." : "No releases loaded"}
-                        </option>
-                      )}
-                      {uevrReleases.map((u) => {
-                        const isRec = u.tag === activeBundle.game.recommendedUevrTag;
-                        return (
-                          <option key={u.tag} value={u.tag}>
-                            {u.installed ? "✓ " : ""}
-                            {u.displayName}
-                            {isRec ? " ★ Recommended" : ""}
-                          </option>
-                        );
-                      })}
-                    </select>
+                  <span className="setting-label">Active Build</span>
+                  <div className="row" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+                    {isUsingRecommendedUevr ? (
+                      <span className="badge badge-teal">
+                        ★ Recommended •{" "}
+                        {activeBundle.game.recommendedUevrLabel ??
+                          recommendedUevrRelease?.displayName ??
+                          "Default"}
+                      </span>
+                    ) : (
+                      <span className="badge badge-neutral">
+                        {formatUevrSource(
+                          selectedUevrRelease?.source ?? inferUevrSource(selectedUevrTag)
+                        )}{" "}
+                        • {selectedUevrRelease?.displayName ?? selectedUevrTag}
+                      </span>
+                    )}
                   </div>
                 </div>
-
-                {activeBundle.game.recommendedUevrLabel && (
-                  <div className="setting-row">
-                    <span className="setting-label">Recommended Build</span>
-                    <span className="badge badge-teal">
-                      {activeBundle.game.recommendedUevrLabel}
-                    </span>
-                  </div>
-                )}
 
                 {uevrError && <div className="muted">{uevrError}</div>}
 
-                <div className="row" style={{ marginTop: "auto", paddingTop: 4 }}>
-                  {selectedUevrRelease && (
+                <div className="row" style={{ flexWrap: "wrap" }}>
+                  {isUsingRecommendedUevr && recommendedUevrRelease && !recommendedUevrRelease.dllsHealthy && (
                     <button
-                      className={`btn ${
-                        selectedUevrRelease.dllsHealthy ? "" : "btn-cyan"
-                      }`}
-                      disabled={busyInstall || !selectedUevrRelease.downloadUrl}
-                      onClick={() => handleInstallUevr(selectedUevrRelease)}
+                      className="btn btn-cyan"
+                      disabled={busyInstall || !recommendedUevrRelease.downloadUrl}
+                      onClick={() => handleInstallUevr(recommendedUevrRelease, true)}
                     >
                       <Download size={14} />
-                      {selectedUevrRelease.dllsHealthy
-                        ? "Reinstall UEVR"
-                        : `Download UEVR (${formatBytes(selectedUevrRelease.sizeBytes)})`}
+                      Download Recommended UEVR ({formatBytes(recommendedUevrRelease.sizeBytes)})
                     </button>
                   )}
+                  {!isUsingRecommendedUevr && (
+                    <button
+                      className="btn"
+                      disabled={busyInstall}
+                      onClick={handleUseRecommendedUevr}
+                    >
+                      Use Recommended
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-ghost"
+                    style={{ marginLeft: "auto" }}
+                    onClick={() => setShowCustomUevr((v) => !v)}
+                  >
+                    Choose Specific Version
+                    {showCustomUevr ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  </button>
                 </div>
+
+                {showCustomUevr && (
+                  <div className="subpanel">
+                    <div className="setting-row">
+                      <span className="setting-label">UEVR Fork</span>
+                      <div className="setting-control">
+                        <select
+                          className="select"
+                          value={uevrFork}
+                          onChange={(e) => handleForkChange(e.target.value as UevrSource)}
+                        >
+                          <option value="praydog">Praydog (Official)</option>
+                          <option value="joeyhodge">Joey Hodge Fork (UE 4.8–5.9)</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="setting-row">
+                      <span className="setting-label">Release</span>
+                      <div className="setting-control">
+                        <select
+                          className="select"
+                          value={selectedUevrTag}
+                          onChange={(e) =>
+                            saveGameSettings({ selectedUevrTag: e.target.value })
+                          }
+                        >
+                          {forkUevrReleases.length === 0 && (
+                            <option value="">
+                              {loadingUevr
+                                ? "Loading UEVR builds..."
+                                : "No releases loaded for this fork"}
+                            </option>
+                          )}
+                          {forkUevrReleases.map((u) => {
+                            const isRec = u.tag === activeBundle.game.recommendedUevrTag;
+                            return (
+                              <option key={u.tag} value={u.tag}>
+                                {u.installed ? "✓ " : ""}
+                                {u.displayName}
+                                {isRec ? " ★ Recommended" : ""}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    </div>
+
+                    {selectedUevrRelease && (
+                      <div className="row" style={{ paddingTop: 2 }}>
+                        <button
+                          className={`btn ${
+                            selectedUevrRelease.dllsHealthy ? "" : "btn-cyan"
+                          }`}
+                          disabled={busyInstall || !selectedUevrRelease.downloadUrl}
+                          onClick={() => handleInstallUevr(selectedUevrRelease, false)}
+                        >
+                          <Download size={14} />
+                          {selectedUevrRelease.dllsHealthy
+                            ? "Reinstall Selected"
+                            : `Download Selected (${formatBytes(selectedUevrRelease.sizeBytes)})`}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </section>
 
               {/* Right Card: VR Mod Profile */}
@@ -868,8 +1122,69 @@ export default function App() {
                   </div>
                 </div>
 
-                {modReleases.length > 0 ? (
-                  <>
+                {recommendedModRelease ? (
+                  <div className="setting-row">
+                    <span className="setting-label">Recommended Version</span>
+                    <span className="badge badge-teal">
+                      {recommendedModRelease.tag} ({formatBytes(recommendedModRelease.sizeBytes)})
+                    </span>
+                  </div>
+                ) : (
+                  <div className="muted" style={{ padding: "4px 0" }}>
+                    {loadingMods
+                      ? "Checking GitHub releases..."
+                      : modError
+                      ? `Could not load releases: ${modError}`
+                      : activeBundle.game.modGithubRepo
+                      ? `No GitHub releases published yet for ${activeBundle.game.modGithubRepo}. Import a local .zip below.`
+                      : "Import a local VR mod .zip package below, or configure a GitHub release repository."}
+                  </div>
+                )}
+
+                <div className="row" style={{ flexWrap: "wrap" }}>
+                  {recommendedModRelease &&
+                    (!activeBundle.modStatus.profileExists ||
+                      activeBundle.modStatus.installedVersion !== recommendedModRelease.tag) && (
+                      <button
+                        className="btn btn-cyan"
+                        disabled={busyInstall}
+                        onClick={() => handleInstallModRelease(recommendedModRelease)}
+                      >
+                        <Download size={14} />
+                        {activeBundle.modStatus.profileExists
+                          ? `Update to ${recommendedModRelease.tag}`
+                          : `Download ${recommendedModRelease.tag}`}
+                      </button>
+                    )}
+                  {!recommendedModRelease && (
+                    <button
+                      className="btn btn-cyan"
+                      disabled={busyInstall}
+                      onClick={() => handleImportLocalModZip(activeBundle)}
+                    >
+                      <Upload size={14} /> Import Local .zip
+                    </button>
+                  )}
+                  <button
+                    className="btn"
+                    onClick={() => handleOpenProfile(activeBundle.game.profileFolderName)}
+                  >
+                    <FolderOpen size={14} /> Profile Folder
+                  </button>
+                  {modReleases.length > 0 && (
+                    <button
+                      className="btn btn-ghost"
+                      style={{ marginLeft: "auto" }}
+                      onClick={() => setShowCustomMod((v) => !v)}
+                    >
+                      Other Versions
+                      {showCustomMod ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                    </button>
+                  )}
+                </div>
+
+                {showCustomMod && modReleases.length > 0 && (
+                  <div className="subpanel">
                     <div className="setting-row">
                       <span className="setting-label">Mod Version</span>
                       <div className="setting-control">
@@ -889,43 +1204,26 @@ export default function App() {
                     {selectedModRelease?.body && (
                       <div className="changelog-box">{selectedModRelease.body}</div>
                     )}
-                  </>
-                ) : (
-                  <div className="muted" style={{ padding: "4px 0" }}>
-                    {loadingMods
-                      ? "Checking GitHub releases..."
-                      : modError
-                      ? `Could not load releases: ${modError}`
-                      : activeBundle.game.modGithubRepo
-                      ? `No GitHub releases published yet for ${activeBundle.game.modGithubRepo}. Import a local .zip below.`
-                      : "Import a local VR mod .zip package below, or configure a GitHub release repository."}
+                    <div className="row" style={{ flexWrap: "wrap" }}>
+                      {selectedModRelease && (
+                        <button
+                          className="btn btn-cyan"
+                          disabled={busyInstall}
+                          onClick={() => handleInstallModRelease(selectedModRelease)}
+                        >
+                          <Download size={14} /> Install {selectedModRelease.tag}
+                        </button>
+                      )}
+                      <button
+                        className="btn"
+                        disabled={busyInstall}
+                        onClick={() => handleImportLocalModZip(activeBundle)}
+                      >
+                        <Upload size={14} /> Import Local .zip
+                      </button>
+                    </div>
                   </div>
                 )}
-
-                <div className="row" style={{ marginTop: "auto", flexWrap: "wrap", paddingTop: 4 }}>
-                  {selectedModRelease && (
-                    <button
-                      className="btn btn-cyan"
-                      disabled={busyInstall}
-                      onClick={handleInstallModRelease}
-                    >
-                      <Download size={14} /> Install {selectedModRelease.tag}
-                    </button>
-                  )}
-                  <button
-                    className={`btn ${!selectedModRelease ? "btn-cyan" : ""}`}
-                    disabled={busyInstall}
-                    onClick={() => handleImportLocalModZip(activeBundle)}
-                  >
-                    <Upload size={14} /> Import Local .zip
-                  </button>
-                  <button
-                    className="btn"
-                    onClick={() => handleOpenProfile(activeBundle.game.profileFolderName)}
-                  >
-                    <FolderOpen size={14} /> Profile Folder
-                  </button>
-                </div>
               </section>
             </div>
 

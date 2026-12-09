@@ -21,9 +21,12 @@ pub struct GameDefinition {
     pub profile_folder_name: String,
     /// GitHub repo ("owner/repo") hosting mod release zips
     pub mod_github_repo: Option<String>,
-    /// Recommended UEVR release tag (from praydog/UEVR-nightly or praydog/UEVR)
+    /// Recommended UEVR release tag (Praydog tag like "nightly-..." or Joey Hodge tag prefixed with "joeyhodge-")
     pub recommended_uevr_tag: Option<String>,
     pub recommended_uevr_label: Option<String>,
+    /// When true, the game remains visible on the launcher tab but cannot be opened/launched
+    #[serde(default)]
+    pub disabled: bool,
     pub nullify_vr_plugins: bool,
     /// "openxr" or "openvr"
     pub default_runtime: String,
@@ -90,6 +93,7 @@ pub fn default_games() -> Vec<GameDefinition> {
                 "nightly-01143-4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d".to_string(),
             ),
             recommended_uevr_label: Some("Nightly 4ee5c6b (2026-08-30)".to_string()),
+            disabled: false,
             nullify_vr_plugins: false,
             default_runtime: "openxr".to_string(),
             inject_delay_ms: 2000,
@@ -114,6 +118,7 @@ pub fn default_games() -> Vec<GameDefinition> {
                 "nightly-01143-4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d".to_string(),
             ),
             recommended_uevr_label: Some("Nightly 4ee5c6b".to_string()),
+            disabled: false,
             nullify_vr_plugins: false,
             default_runtime: "openxr".to_string(),
             inject_delay_ms: 2500,
@@ -133,11 +138,14 @@ pub fn default_games() -> Vec<GameDefinition> {
             launch_args: vec![],
             target_process_name: "SpeciesUnknown-Win64-Shipping.exe".to_string(),
             profile_folder_name: "SpeciesUnknown-Win64-Shipping".to_string(),
-            mod_github_repo: None,
+            mod_github_repo: Some("chesjon/SpeciesUnknownVR".to_string()),
             recommended_uevr_tag: Some(
-                "nightly-01143-4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d".to_string(),
+                "joeyhodge-subnautica2compatibilityupdate".to_string(),
             ),
-            recommended_uevr_label: Some("Nightly 4ee5c6b".to_string()),
+            recommended_uevr_label: Some(
+                "Joey Hodge — Sea-quel Compatibility (2026-12-06)".to_string(),
+            ),
+            disabled: false,
             nullify_vr_plugins: false,
             default_runtime: "openxr".to_string(),
             inject_delay_ms: 2500,

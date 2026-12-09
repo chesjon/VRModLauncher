@@ -23,7 +23,8 @@ pub struct DownloadProgress {
 pub struct UevrReleaseInfo {
     pub tag: String,
     pub display_name: String,
-    pub channel: String, // "nightly" | "stable"
+    pub source: String,  // "praydog" | "joeyhodge"
+    pub channel: String, // "nightly" | "stable" | "fork"
     pub published_at: String,
     pub download_url: String,
     pub sha256_url: Option<String>,
@@ -137,116 +138,200 @@ pub fn check_uevr_dlls_healthy_for_runtime(dir: &Path, runtime: &str) -> bool {
 
 fn format_uevr_display_name(tag: &str, channel: &str, published_at: &str) -> String {
     let date = published_at.split('T').next().unwrap_or("");
+    let suffix = if date.is_empty() {
+        String::new()
+    } else {
+        format!(" • {date}")
+    };
     if channel == "nightly" {
-        // e.g. nightly-01143-4ee5c6b6162... -> Nightly #01143 (4ee5c6b) - 2026-08-30
+        // e.g. nightly-01143-4ee5c6b6162... -> Nightly #01143 (4ee5c6b) • 2026-08-30
         let parts: Vec<&str> = tag.split('-').collect();
         if parts.len() >= 3 {
             let num = parts[1];
             let hash = &parts[2][..parts[2].len().min(7)];
-            return format!("Nightly #{num} ({hash}) • {date}");
+            return format!("Nightly #{num} ({hash}){suffix}");
         }
-        format!("{tag} • {date}")
+        format!("{tag}{suffix}")
+    } else if channel == "fork" {
+        let raw = tag.strip_prefix("joeyhodge-").unwrap_or(tag);
+        format!("{raw}{suffix}")
     } else {
-        format!("Stable v{tag} • {date}")
+        format!("Stable v{tag}{suffix}")
     }
+}
+
+fn format_joeyhodge_display_name(tag: &str, name: Option<&str>, published_at: &str) -> String {
+    let date = published_at.split('T').next().unwrap_or("");
+    let title = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(tag);
+    if date.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} • {date}")
+    }
+}
+
+fn pick_joeyhodge_zip_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    // Prefer standard uevr.zip over DIBRMONOuevr.zip / MONODIBRuevr.zip
+    assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("uevr.zip"))
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower.ends_with(".zip") && !lower.contains("dibr")
+            })
+        })
+}
+
+async fn fetch_gh_releases(client: &reqwest::Client, url: &str) -> Vec<GhRelease> {
+    if let Ok(resp) = client.get(url).send().await {
+        if resp.status().is_success() {
+            if let Ok(releases) = resp.json::<Vec<GhRelease>>().await {
+                return releases;
+            }
+        }
+    }
+    Vec::new()
 }
 
 pub async fn fetch_uevr_releases() -> Result<Vec<UevrReleaseInfo>, String> {
     let client = http_client()?;
     let mut results = Vec::new();
 
-    // Fetch nightlies (latest 15)
     let nightly_url = "https://api.github.com/repos/praydog/UEVR-nightly/releases?per_page=15";
-    if let Ok(resp) = client.get(nightly_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(releases) = resp.json::<Vec<GhRelease>>().await {
-                for r in releases {
-                    let zip_asset = r
-                        .assets
-                        .iter()
-                        .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"));
-                    let sha_asset = r
-                        .assets
-                        .iter()
-                        .find(|a| a.name.to_ascii_lowercase().ends_with(".sha256"));
-                    if let Some(zip) = zip_asset {
-                        let published = r.published_at.unwrap_or_default();
-                        let dir = uevr_version_dir(&r.tag_name).ok();
-                        let installed = dir.as_ref().map(|d| d.exists()).unwrap_or(false);
-                        let healthy = dir
-                            .as_ref()
-                            .map(|d| check_uevr_dlls_healthy(d))
-                            .unwrap_or(false);
-                        results.push(UevrReleaseInfo {
-                            display_name: format_uevr_display_name(
-                                &r.tag_name,
-                                "nightly",
-                                &published,
-                            ),
-                            tag: r.tag_name,
-                            channel: "nightly".to_string(),
-                            published_at: published,
-                            download_url: zip.browser_download_url.clone(),
-                            sha256_url: sha_asset.map(|s| s.browser_download_url.clone()),
-                            size_bytes: zip.size,
-                            installed,
-                            dlls_healthy: healthy,
-                            install_dir: if installed {
-                                dir.map(|d| d.to_string_lossy().to_string())
-                            } else {
-                                None
-                            },
-                        });
-                    }
-                }
-            }
+    let stable_url = "https://api.github.com/repos/praydog/UEVR/releases?per_page=5";
+    let joeyhodge_url = "https://api.github.com/repos/joeyhodge/UEVR/releases?per_page=15";
+
+    let (nightly_releases, stable_releases, joeyhodge_releases) = tokio::join!(
+        fetch_gh_releases(&client, nightly_url),
+        fetch_gh_releases(&client, stable_url),
+        fetch_gh_releases(&client, joeyhodge_url),
+    );
+
+    // Praydog nightlies
+    for r in nightly_releases {
+        let zip_asset = r
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"));
+        let sha_asset = r
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".sha256"));
+        if let Some(zip) = zip_asset {
+            let published = r.published_at.unwrap_or_default();
+            let dir = uevr_version_dir(&r.tag_name).ok();
+            let installed = dir.as_ref().map(|d| d.exists()).unwrap_or(false);
+            let healthy = dir
+                .as_ref()
+                .map(|d| check_uevr_dlls_healthy(d))
+                .unwrap_or(false);
+            results.push(UevrReleaseInfo {
+                display_name: format_uevr_display_name(&r.tag_name, "nightly", &published),
+                tag: r.tag_name,
+                source: "praydog".to_string(),
+                channel: "nightly".to_string(),
+                published_at: published,
+                download_url: zip.browser_download_url.clone(),
+                sha256_url: sha_asset.map(|s| s.browser_download_url.clone()),
+                size_bytes: zip.size,
+                installed,
+                dlls_healthy: healthy,
+                install_dir: if installed {
+                    dir.map(|d| d.to_string_lossy().to_string())
+                } else {
+                    None
+                },
+            });
         }
     }
 
-    // Fetch stable releases (latest 5)
-    let stable_url = "https://api.github.com/repos/praydog/UEVR/releases?per_page=5";
-    if let Ok(resp) = client.get(stable_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(releases) = resp.json::<Vec<GhRelease>>().await {
-                for r in releases {
-                    let zip_asset = r
-                        .assets
-                        .iter()
-                        .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"));
-                    let sha_asset = r
-                        .assets
-                        .iter()
-                        .find(|a| a.name.to_ascii_lowercase().ends_with(".sha256"));
-                    if let Some(zip) = zip_asset {
-                        let published = r.published_at.unwrap_or_default();
-                        let dir = uevr_version_dir(&r.tag_name).ok();
-                        let installed = dir.as_ref().map(|d| d.exists()).unwrap_or(false);
-                        let healthy = dir
-                            .as_ref()
-                            .map(|d| check_uevr_dlls_healthy(d))
-                            .unwrap_or(false);
-                        results.push(UevrReleaseInfo {
-                            display_name: format_uevr_display_name(
-                                &r.tag_name,
-                                "stable",
-                                &published,
-                            ),
-                            tag: r.tag_name,
-                            channel: "stable".to_string(),
-                            published_at: published,
-                            download_url: zip.browser_download_url.clone(),
-                            sha256_url: sha_asset.map(|s| s.browser_download_url.clone()),
-                            size_bytes: zip.size,
-                            installed,
-                            dlls_healthy: healthy,
-                            install_dir: if installed {
-                                dir.map(|d| d.to_string_lossy().to_string())
-                            } else {
-                                None
-                            },
-                        });
-                    }
-                }
+    // Praydog stable releases
+    for r in stable_releases {
+        let zip_asset = r
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"));
+        let sha_asset = r
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".sha256"));
+        if let Some(zip) = zip_asset {
+            let published = r.published_at.unwrap_or_default();
+            let dir = uevr_version_dir(&r.tag_name).ok();
+            let installed = dir.as_ref().map(|d| d.exists()).unwrap_or(false);
+            let healthy = dir
+                .as_ref()
+                .map(|d| check_uevr_dlls_healthy(d))
+                .unwrap_or(false);
+            results.push(UevrReleaseInfo {
+                display_name: format_uevr_display_name(&r.tag_name, "stable", &published),
+                tag: r.tag_name,
+                source: "praydog".to_string(),
+                channel: "stable".to_string(),
+                published_at: published,
+                download_url: zip.browser_download_url.clone(),
+                sha256_url: sha_asset.map(|s| s.browser_download_url.clone()),
+                size_bytes: zip.size,
+                installed,
+                dlls_healthy: healthy,
+                install_dir: if installed {
+                    dir.map(|d| d.to_string_lossy().to_string())
+                } else {
+                    None
+                },
+            });
+        }
+    }
+
+    // Joey Hodge fork releases (joeyhodge/UEVR)
+    for r in joeyhodge_releases {
+        let zip_asset = pick_joeyhodge_zip_asset(&r.assets);
+        let sha_asset = r
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".sha256"));
+        if let Some(zip) = zip_asset {
+            let published = r.published_at.unwrap_or_default();
+            let prefixed_tag = format!("joeyhodge-{}", r.tag_name);
+            let dir = uevr_version_dir(&prefixed_tag).ok();
+            let installed = dir.as_ref().map(|d| d.exists()).unwrap_or(false);
+            let healthy = dir
+                .as_ref()
+                .map(|d| check_uevr_dlls_healthy(d))
+                .unwrap_or(false);
+            results.push(UevrReleaseInfo {
+                display_name: format_joeyhodge_display_name(
+                    &r.tag_name,
+                    r.name.as_deref(),
+                    &published,
+                ),
+                tag: prefixed_tag,
+                source: "joeyhodge".to_string(),
+                channel: "fork".to_string(),
+                published_at: published,
+                download_url: zip.browser_download_url.clone(),
+                sha256_url: sha_asset.map(|s| s.browser_download_url.clone()),
+                size_bytes: zip.size,
+                installed,
+                dlls_healthy: healthy,
+                install_dir: if installed {
+                    dir.map(|d| d.to_string_lossy().to_string())
+                } else {
+                    None
+                },
+            });
+        }
+    }
+
+    // Merge any locally installed versions not present in the latest fetched pages
+    if let Ok(local_versions) = list_installed_uevr_versions() {
+        for local in local_versions {
+            if !results.iter().any(|r| r.tag == local.tag) {
+                results.push(local);
             }
         }
     }
@@ -269,15 +354,18 @@ pub fn list_installed_uevr_versions() -> Result<Vec<UevrReleaseInfo>, String> {
             let path = entry.path();
             if path.is_dir() {
                 let tag = entry.file_name().to_string_lossy().to_string();
-                let channel = if tag.starts_with("nightly") {
-                    "nightly"
+                let (source, channel) = if tag.starts_with("joeyhodge-") {
+                    ("joeyhodge", "fork")
+                } else if tag.starts_with("nightly") {
+                    ("praydog", "nightly")
                 } else {
-                    "stable"
+                    ("praydog", "stable")
                 };
                 let healthy = check_uevr_dlls_healthy(&path);
                 installed.push(UevrReleaseInfo {
                     display_name: format_uevr_display_name(&tag, channel, ""),
                     tag,
+                    source: source.to_string(),
                     channel: channel.to_string(),
                     published_at: String::new(),
                     download_url: String::new(),

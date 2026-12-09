@@ -11,6 +11,7 @@ export interface GameDefinition {
   modGithubRepo: string | null;
   recommendedUevrTag: string | null;
   recommendedUevrLabel: string | null;
+  disabled: boolean;
   nullifyVrPlugins: boolean;
   defaultRuntime: string;
   injectDelayMs: number;
@@ -53,10 +54,13 @@ export interface GameStatusBundle {
   processInjected: boolean;
 }
 
+export type UevrSource = "praydog" | "joeyhodge";
+
 export interface UevrReleaseInfo {
   tag: string;
   displayName: string;
-  channel: "nightly" | "stable";
+  source: UevrSource;
+  channel: "nightly" | "stable" | "fork";
   publishedAt: string;
   downloadUrl: string;
   sha256Url: string | null;
