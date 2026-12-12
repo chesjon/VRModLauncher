@@ -35,7 +35,9 @@ param(
     [switch]$NoBundle,
     [string]$Bundles = "",
     [switch]$Clean,
-    [string]$OutputDir = ""
+    [string]$OutputDir = "",
+    [string]$Notes = "",
+    [string]$SigningKeyPath = ""
 )
 
 Set-StrictMode -Version Latest
@@ -125,6 +127,24 @@ try {
     }
 
     Write-Step "Building Tauri application"
+    # Auto-load Tauri updater signing key if present so signed updater artifacts (.sig) are produced
+    $defaultKeyPath = if (-not [string]::IsNullOrWhiteSpace($SigningKeyPath)) {
+        $SigningKeyPath
+    } else {
+        Join-Path (Join-Path $env:USERPROFILE ".tauri") "vr-launcher.key"
+    }
+    if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY) -and (Test-Path $defaultKeyPath)) {
+        $env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content -Path $defaultKeyPath -Raw).Trim()
+        if ($null -eq $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
+        }
+        Write-Host "Signing : Loaded updater private key from $defaultKeyPath" -ForegroundColor DarkGray
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+        Write-Host "Signing : Using TAURI_SIGNING_PRIVATE_KEY from environment" -ForegroundColor DarkGray
+    } else {
+        Write-Warning "No Tauri updater signing key found (checked TAURI_SIGNING_PRIVATE_KEY and $defaultKeyPath). Signed updater artifacts (.sig / latest.json) will not be generated."
+    }
+
     $tauriArgs = @("run", "tauri", "--", "build")
     if ($DebugBuild) {
         $tauriArgs += "--debug"
@@ -152,7 +172,10 @@ try {
     $targetProfilePath = Join-Path (Join-Path (Join-Path $RepoRoot "src-tauri") "target") $profileDir
     $stagedFiles = New-Object System.Collections.Generic.List[string]
 
-    # 1. Stage Windows installers (NSIS .exe and MSI .msi)
+    $nsisExeName = $null
+    $nsisSigContent = $null
+
+    # 1. Stage Windows installers (NSIS .exe, .exe.sig, and MSI .msi)
     if (-not $NoBundle) {
         $bundlePath = Join-Path $targetProfilePath "bundle"
         $nsisPath = Join-Path $bundlePath "nsis"
@@ -163,6 +186,15 @@ try {
                 $dest = Join-Path $OutputDir $_.Name
                 Copy-Item -Path $_.FullName -Destination $dest -Force
                 $stagedFiles.Add($dest)
+                $nsisExeName = $_.Name
+
+                $sigSource = "$($_.FullName).sig"
+                if (Test-Path $sigSource) {
+                    $sigDest = Join-Path $OutputDir "$($_.Name).sig"
+                    Copy-Item -Path $sigSource -Destination $sigDest -Force
+                    $stagedFiles.Add($sigDest)
+                    $nsisSigContent = (Get-Content -Path $sigSource -Raw).Trim()
+                }
             }
         }
 
@@ -201,6 +233,34 @@ try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($checksumPath, ($checksumLines -join "`n") + "`n", $utf8NoBom)
     $stagedFiles.Add($checksumPath)
+
+    # 4. Generate Tauri updater manifest (latest.json) for GitHub Releases
+    if ($nsisExeName -and $nsisSigContent) {
+        $ghNormalizedAsset = $nsisExeName -replace ' ', '.'
+        $downloadUrl = "https://github.com/chesjon/VRModLauncher/releases/download/v${version}/${ghNormalizedAsset}"
+        $releaseNotes = if (-not [string]::IsNullOrWhiteSpace($Notes)) {
+            $Notes
+        } else {
+            "VR Mod Launcher v${version}"
+        }
+        $latestManifest = [ordered]@{
+            version   = $version
+            notes     = $releaseNotes
+            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{
+                "windows-x86_64" = [ordered]@{
+                    signature = $nsisSigContent
+                    url       = $downloadUrl
+                }
+            }
+        }
+        $latestJsonPath = Join-Path $OutputDir "latest.json"
+        $latestJsonText = ($latestManifest | ConvertTo-Json -Depth 4) + "`n"
+        [System.IO.File]::WriteAllText($latestJsonPath, $latestJsonText, $utf8NoBom)
+        $stagedFiles.Add($latestJsonPath)
+    } elseif (-not $NoBundle) {
+        Write-Warning "Skipping latest.json generation because NSIS installer or its .sig file was not found."
+    }
 
     Write-Step "Build complete! Staged artifacts:"
     Get-ChildItem -Path $OutputDir -File | Sort-Object Name | ForEach-Object {

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -14,6 +16,7 @@ import {
   Gamepad2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Shield,
   Terminal,
   Upload,
@@ -24,6 +27,8 @@ import type {
   GameStatusBundle,
   InstalledModStatus,
   LaunchEvent,
+  LauncherInfo,
+  LauncherReleaseInfo,
   ModReleaseInfo,
   UevrConnectionState,
   UevrReleaseInfo,
@@ -200,6 +205,21 @@ export default function App() {
     commandThreadId: 0,
   });
 
+  // Launcher self-update & rollback state
+  const [launcherInfo, setLauncherInfo] = useState<LauncherInfo | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [fallbackLatestRelease, setFallbackLatestRelease] = useState<LauncherReleaseInfo | null>(null);
+  const [checkingLauncherUpdate, setCheckingLauncherUpdate] = useState(false);
+  const [launcherUpdateStatus, setLauncherUpdateStatus] = useState<string | null>(null);
+  const [launcherUpdateError, setLauncherUpdateError] = useState<string | null>(null);
+  const [installingLauncherUpdate, setInstallingLauncherUpdate] = useState(false);
+  const [launcherReleases, setLauncherReleases] = useState<LauncherReleaseInfo[]>([]);
+  const [loadingLauncherReleases, setLoadingLauncherReleases] = useState(false);
+  const [launcherReleasesError, setLauncherReleasesError] = useState<string | null>(null);
+  const [showLauncherHistory, setShowLauncherHistory] = useState(false);
+  const [selectedLauncherTag, setSelectedLauncherTag] = useState<string>("");
+  const [confirmRollbackTag, setConfirmRollbackTag] = useState<string | null>(null);
+
   const [logs, setLogs] = useState<string[]>([]);
   const addLog = useCallback((msg: string) => {
     const ts = new Date().toLocaleTimeString();
@@ -260,6 +280,89 @@ export default function App() {
       setLoadingModsByGame((prev) => ({ ...prev, [gameId]: false }));
     }
   }, []);
+
+  const loadLauncherReleases = useCallback(async () => {
+    setLoadingLauncherReleases(true);
+    setLauncherReleasesError(null);
+    try {
+      const list = await invoke<LauncherReleaseInfo[]>("get_launcher_releases");
+      setLauncherReleases(list);
+      return list;
+    } catch (e) {
+      setLauncherReleasesError(String(e));
+      return [] as LauncherReleaseInfo[];
+    } finally {
+      setLoadingLauncherReleases(false);
+    }
+  }, []);
+
+  const didStartupUpdateCheckRef = useRef(false);
+
+  const checkForLauncherUpdate = useCallback(
+    async (silent = false) => {
+      setCheckingLauncherUpdate(true);
+      if (!silent) {
+        setLauncherUpdateError(null);
+        setLauncherUpdateStatus(null);
+      }
+      try {
+        const update = await check();
+        if (update) {
+          setAvailableUpdate(update);
+          setFallbackLatestRelease(null);
+          setLauncherUpdateStatus(`Update available: v${update.version}`);
+          if (!silent) {
+            addLog(`Launcher update available: v${update.version}`);
+          }
+          return;
+        }
+        setAvailableUpdate(null);
+        setFallbackLatestRelease(null);
+        if (!silent) {
+          setLauncherUpdateStatus("You are on the latest version.");
+        }
+      } catch (e) {
+        // If latest.json isn't published yet (or offline), fall back to GitHub Releases on manual checks
+        if (!silent) {
+          try {
+            const info = await invoke<LauncherInfo>("get_launcher_info");
+            setLauncherInfo(info);
+            const releases = await loadLauncherReleases();
+            const latest = releases.find((r) => !r.prerelease) ?? releases[0] ?? null;
+            const curVer = parseSemver(info.version);
+            const latestVer = parseSemver(latest?.version);
+            if (latest && curVer && latestVer && compareSemver(latestVer, curVer) > 0) {
+              setFallbackLatestRelease(latest);
+              setLauncherUpdateStatus(`Update available: ${latest.tag}`);
+              addLog(`Launcher update available: ${latest.tag}`);
+            } else if (releases.length > 0) {
+              setFallbackLatestRelease(null);
+              setLauncherUpdateStatus("You are on the latest version.");
+            } else {
+              setLauncherUpdateError(`Update check failed: ${String(e)}`);
+            }
+          } catch (fallbackErr) {
+            setLauncherUpdateError(`Update check failed: ${String(fallbackErr)}`);
+          }
+        }
+      } finally {
+        setCheckingLauncherUpdate(false);
+      }
+    },
+    [addLog, loadLauncherReleases]
+  );
+
+  // One-time startup check for launcher info & updates
+  useEffect(() => {
+    if (didStartupUpdateCheckRef.current) return;
+    didStartupUpdateCheckRef.current = true;
+    invoke<LauncherInfo>("get_launcher_info")
+      .then((info) => setLauncherInfo(info))
+      .catch(() => {
+        // ignore
+      });
+    checkForLauncherUpdate(true);
+  }, [checkForLauncherUpdate]);
 
   // Initial load + event listeners + live polling
   useEffect(() => {
@@ -705,6 +808,154 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    if (launcherReleases.length === 0) {
+      setSelectedLauncherTag("");
+      return;
+    }
+    if (!launcherReleases.some((r) => r.tag === selectedLauncherTag)) {
+      const currentVer = launcherInfo?.version;
+      const firstOther = launcherReleases.find((r) => r.version !== currentVer);
+      setSelectedLauncherTag((firstOther ?? launcherReleases[0]).tag);
+    }
+  }, [launcherReleases, selectedLauncherTag, launcherInfo?.version]);
+
+  const selectedLauncherRelease = useMemo(
+    () => launcherReleases.find((r) => r.tag === selectedLauncherTag) ?? null,
+    [launcherReleases, selectedLauncherTag]
+  );
+
+  const pendingUpdateVersion = availableUpdate
+    ? availableUpdate.version
+    : fallbackLatestRelease?.version ?? null;
+  const pendingUpdateNotes = availableUpdate
+    ? availableUpdate.body ?? ""
+    : fallbackLatestRelease?.body ?? "";
+  const pendingUpdateDate = availableUpdate
+    ? availableUpdate.date ?? ""
+    : fallbackLatestRelease?.publishedAt ?? "";
+
+  const handleInstallSpecificLauncherRelease = async (rel: LauncherReleaseInfo) => {
+    const isPortable = launcherInfo?.installMode === "portable";
+    const downloadUrl = isPortable
+      ? rel.portableUrl ?? rel.setupUrl
+      : rel.setupUrl ?? rel.portableUrl;
+    const assetName = isPortable
+      ? rel.portableAssetName ?? rel.setupAssetName
+      : rel.setupAssetName ?? rel.portableAssetName;
+    const usePortableSwap = Boolean(isPortable && rel.portableUrl);
+
+    if (!downloadUrl || !assetName) {
+      setLauncherUpdateError(
+        `Release ${rel.tag} does not have a compatible Windows asset to download.`
+      );
+      return;
+    }
+
+    setLauncherUpdateError(null);
+    setConfirmRollbackTag(null);
+    setInstallingLauncherUpdate(true);
+    addLog(
+      `Downloading VR Mod Launcher ${rel.tag} (${usePortableSwap ? "portable" : "installer"})...`
+    );
+    try {
+      await invoke("install_launcher_release", {
+        tag: rel.tag,
+        downloadUrl,
+        assetName,
+        sha256sumsUrl: rel.sha256sumsUrl,
+        usePortableSwap,
+      });
+    } catch (e) {
+      setLauncherUpdateError(String(e));
+      addLog(`Launcher version change failed: ${e}`);
+      setInstallingLauncherUpdate(false);
+      setDownloadProg(null);
+    }
+  };
+
+  const handleInstallLatestLauncherUpdate = async () => {
+    const isPortable = launcherInfo?.installMode === "portable";
+
+    // For installed builds with a signed Tauri updater manifest, use the official signed updater
+    if (availableUpdate && !isPortable) {
+      setLauncherUpdateError(null);
+      setInstallingLauncherUpdate(true);
+      addLog(`Downloading signed launcher update v${availableUpdate.version}...`);
+      let downloaded = 0;
+      let total: number | null = null;
+      try {
+        await availableUpdate.downloadAndInstall((event) => {
+          if (event.event === "Started") {
+            total = event.data.contentLength ?? null;
+            downloaded = 0;
+            setDownloadProg({
+              id: "launcher:update",
+              label: `VR Mod Launcher v${availableUpdate.version}`,
+              downloaded: 0,
+              total,
+              stage: "downloading",
+            });
+          } else if (event.event === "Progress") {
+            downloaded += event.data.chunkLength;
+            setDownloadProg({
+              id: "launcher:update",
+              label: `VR Mod Launcher v${availableUpdate.version}`,
+              downloaded,
+              total,
+              stage: "downloading",
+            });
+          } else if (event.event === "Finished") {
+            setDownloadProg({
+              id: "launcher:update",
+              label: `VR Mod Launcher v${availableUpdate.version}`,
+              downloaded: total ?? downloaded,
+              total,
+              stage: "extracting",
+            });
+          }
+        });
+        addLog(`Launcher v${availableUpdate.version} installed. Relaunching...`);
+        await relaunch();
+      } catch (e) {
+        setLauncherUpdateError(String(e));
+        addLog(`Launcher update failed: ${e}`);
+        setInstallingLauncherUpdate(false);
+        setDownloadProg(null);
+      }
+      return;
+    }
+
+    // Portable builds (or fallback when latest.json isn't present): update in-place via GitHub Releases
+    if (fallbackLatestRelease) {
+      await handleInstallSpecificLauncherRelease(fallbackLatestRelease);
+      return;
+    }
+
+    const releases =
+      launcherReleases.length > 0 ? launcherReleases : await loadLauncherReleases();
+    const target =
+      (availableUpdate
+        ? releases.find((r) => r.version === availableUpdate.version)
+        : null) ??
+      releases.find((r) => !r.prerelease) ??
+      releases[0];
+    if (target) {
+      await handleInstallSpecificLauncherRelease(target);
+    } else {
+      setLauncherUpdateError("Could not locate a downloadable release asset on GitHub.");
+    }
+  };
+
+  const handleToggleLauncherHistory = () => {
+    const next = !showLauncherHistory;
+    setShowLauncherHistory(next);
+    setConfirmRollbackTag(null);
+    if (next && launcherReleases.length === 0 && !loadingLauncherReleases) {
+      loadLauncherReleases();
+    }
+  };
+
   const progressPct =
     downloadProg && downloadProg.total && downloadProg.total > 0
       ? Math.min(100, Math.round((downloadProg.downloaded / downloadProg.total) * 100))
@@ -737,6 +988,19 @@ export default function App() {
         </nav>
 
         <div className="topbar-right">
+          {pendingUpdateVersion && (
+            <button
+              className="btn btn-cyan"
+              style={{ padding: "5px 11px", fontSize: 12 }}
+              onClick={() => {
+                setSelectedGameId(null);
+                setActiveTab("settings");
+              }}
+              title={`Launcher v${pendingUpdateVersion} is available — click to update`}
+            >
+              <ArrowUpCircle size={13} /> Update v{pendingUpdateVersion}
+            </button>
+          )}
           <div
             className={`status-pill ${
               uevrConn.connected ? "connected" : anyUevrReady ? "ready" : ""
@@ -1672,6 +1936,265 @@ export default function App() {
 
             <section className="card">
               <div className="card-header">
+                <h2 className="card-title">Launcher Updates &amp; Versions</h2>
+                <div className="row" style={{ gap: 8 }}>
+                  <span className="badge badge-neutral mono">
+                    v{launcherInfo?.version ?? "0.1.3"}
+                  </span>
+                  {launcherInfo && (
+                    <span
+                      className={`badge ${
+                        launcherInfo.installMode === "installed"
+                          ? "badge-green"
+                          : launcherInfo.installMode === "portable"
+                          ? "badge-teal"
+                          : "badge-amber"
+                      }`}
+                      title={
+                        launcherInfo.installMode === "installed"
+                          ? "Installed edition — uses signed Tauri in-app updates"
+                          : launcherInfo.installMode === "portable"
+                          ? "Portable edition — updates replace the standalone .exe in place"
+                          : "Development build"
+                      }
+                    >
+                      {launcherInfo.installMode === "installed"
+                        ? "Installed"
+                        : launcherInfo.installMode === "portable"
+                        ? "Portable"
+                        : "Dev Build"}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {launcherUpdateError && (
+                <div className="alert alert-error">
+                  <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+                  <span style={{ flex: 1 }}>{launcherUpdateError}</span>
+                  <button className="btn" onClick={() => setLauncherUpdateError(null)}>
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {downloadProg?.id === "launcher:update" && (
+                <div className="subpanel" style={{ gap: 6 }}>
+                  <div className="row" style={{ justifyContent: "space-between", fontSize: 12 }}>
+                    <span>
+                      {downloadProg.stage === "verifying"
+                        ? `Verifying checksum for ${downloadProg.label}...`
+                        : downloadProg.stage === "extracting"
+                        ? `Installing ${downloadProg.label}...`
+                        : `Downloading ${downloadProg.label}...`}
+                    </span>
+                    <span className="mono muted">
+                      {progressPct !== null
+                        ? `${progressPct}% (${formatBytes(downloadProg.downloaded)} / ${formatBytes(
+                            downloadProg.total ?? 0
+                          )})`
+                        : downloadProg.downloaded > 0
+                        ? formatBytes(downloadProg.downloaded)
+                        : ""}
+                    </span>
+                  </div>
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width:
+                          downloadProg.stage === "verifying" ||
+                          downloadProg.stage === "extracting"
+                            ? "100%"
+                            : `${progressPct ?? 25}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {pendingUpdateVersion ? (
+                <div className="subpanel">
+                  <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+                    <div className="row" style={{ gap: 8 }}>
+                      <ArrowUpCircle size={16} />
+                      <strong>New version available: v{pendingUpdateVersion}</strong>
+                      {pendingUpdateDate && (
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          • {formatShortDate(pendingUpdateDate)}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      className="btn btn-cyan"
+                      disabled={installingLauncherUpdate}
+                      onClick={handleInstallLatestLauncherUpdate}
+                    >
+                      <Download size={14} />
+                      {installingLauncherUpdate
+                        ? "Updating..."
+                        : `Update to v${pendingUpdateVersion}`}
+                    </button>
+                  </div>
+                  {pendingUpdateNotes && (
+                    <div className="changelog-box">{pendingUpdateNotes}</div>
+                  )}
+                </div>
+              ) : (
+                <div className="setting-row">
+                  <span className="setting-label">
+                    {launcherUpdateStatus ?? "Updates are downloaded directly from GitHub Releases."}
+                  </span>
+                </div>
+              )}
+
+              <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+                <button
+                  className="btn"
+                  disabled={checkingLauncherUpdate || installingLauncherUpdate}
+                  onClick={() => checkForLauncherUpdate(false)}
+                >
+                  <RefreshCw size={14} />
+                  {checkingLauncherUpdate ? "Checking..." : "Check for Updates"}
+                </button>
+                <button
+                  className="btn btn-ghost"
+                  style={{ marginLeft: "auto" }}
+                  onClick={handleToggleLauncherHistory}
+                >
+                  <RotateCcw size={14} />
+                  Previous Versions &amp; Rollback
+                  {showLauncherHistory ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                </button>
+              </div>
+
+              {showLauncherHistory && (
+                <div className="subpanel">
+                  <div className="row" style={{ justifyContent: "space-between" }}>
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      Switch to any version still available on GitHub Releases (
+                      {launcherInfo?.repo ?? "chesjon/VRModLauncher"}).
+                    </span>
+                    <button
+                      className="btn btn-ghost"
+                      disabled={loadingLauncherReleases || installingLauncherUpdate}
+                      onClick={() => loadLauncherReleases()}
+                    >
+                      <RefreshCw size={13} /> Refresh
+                    </button>
+                  </div>
+
+                  {launcherReleasesError && (
+                    <div className="alert alert-error">
+                      <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                      <span>{launcherReleasesError}</span>
+                    </div>
+                  )}
+
+                  {loadingLauncherReleases ? (
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      Loading releases from GitHub...
+                    </div>
+                  ) : launcherReleases.length === 0 ? (
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      No downloadable releases found.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="setting-row">
+                        <span className="setting-label">Target Version</span>
+                        <div className="setting-control">
+                          <select
+                            className="select"
+                            value={selectedLauncherTag}
+                            onChange={(e) => {
+                              setSelectedLauncherTag(e.target.value);
+                              setConfirmRollbackTag(null);
+                            }}
+                          >
+                            {launcherReleases.map((r) => {
+                              const isCurrent = r.version === launcherInfo?.version;
+                              const size =
+                                launcherInfo?.installMode === "portable"
+                                  ? r.portableSizeBytes || r.setupSizeBytes
+                                  : r.setupSizeBytes || r.portableSizeBytes;
+                              return (
+                                <option key={r.tag} value={r.tag}>
+                                  {r.tag}
+                                  {isCurrent ? " (Current)" : ""}
+                                  {r.publishedAt ? ` • ${formatShortDate(r.publishedAt)}` : ""}
+                                  {size > 0 ? ` (${formatBytes(size)})` : ""}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </div>
+                      </div>
+
+                      {selectedLauncherRelease?.body && (
+                        <div className="changelog-box">{selectedLauncherRelease.body}</div>
+                      )}
+
+                      {selectedLauncherRelease && (() => {
+                        const isCurrent =
+                          selectedLauncherRelease.version === launcherInfo?.version;
+                        const curSem = parseSemver(launcherInfo?.version);
+                        const selSem = parseSemver(selectedLauncherRelease.version);
+                        const isDowngrade =
+                          Boolean(curSem && selSem && compareSemver(selSem, curSem) < 0);
+                        const actionLabel = isCurrent
+                          ? `Reinstall ${selectedLauncherRelease.tag}`
+                          : isDowngrade
+                          ? `Roll Back to ${selectedLauncherRelease.tag}`
+                          : `Install ${selectedLauncherRelease.tag}`;
+
+                        return (
+                          <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+                            {confirmRollbackTag === selectedLauncherRelease.tag ? (
+                              <>
+                                <button
+                                  className="btn btn-warning"
+                                  disabled={installingLauncherUpdate}
+                                  onClick={() =>
+                                    handleInstallSpecificLauncherRelease(selectedLauncherRelease)
+                                  }
+                                >
+                                  <RotateCcw size={14} /> Confirm {actionLabel}
+                                </button>
+                                <button
+                                  className="btn"
+                                  disabled={installingLauncherUpdate}
+                                  onClick={() => setConfirmRollbackTag(null)}
+                                >
+                                  Cancel
+                                </button>
+                                <span className="muted" style={{ fontSize: 11.5 }}>
+                                  The launcher will download, verify SHA-256, install, and restart.
+                                </span>
+                              </>
+                            ) : (
+                              <button
+                                className={isDowngrade ? "btn btn-warning" : "btn btn-cyan"}
+                                disabled={installingLauncherUpdate}
+                                onClick={() =>
+                                  setConfirmRollbackTag(selectedLauncherRelease.tag)
+                                }
+                              >
+                                {isDowngrade ? <RotateCcw size={14} /> : <Download size={14} />}
+                                {actionLabel}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </>
+                  )}
+                </div>
+              )}
+            </section>
+
+            <section className="card">
+              <div className="card-header">
                 <h2 className="card-title">System &amp; UEVR</h2>
                 {isAdmin ? (
                   <span className="badge badge-green">
@@ -1751,7 +2274,7 @@ export default function App() {
             </button>
           )}
         </div>
-        <span>v0.1.0</span>
+        <span>v{launcherInfo?.version ?? "0.1.3"}</span>
       </footer>
     </div>
   );

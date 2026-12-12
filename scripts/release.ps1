@@ -189,7 +189,17 @@ try {
         Write-Step "Skipping build (-SkipBuild); using existing artifacts in $ArtifactsDir"
     } else {
         Write-Step "Running build script"
-        & $BuildScript -Clean -OutputDir $ArtifactsDir
+        $buildNotes = ""
+        if (-not [string]::IsNullOrWhiteSpace($NotesFile)) {
+            $buildNotes = (Get-Content -Path $NotesFile -Raw).Trim()
+        } elseif (-not [string]::IsNullOrWhiteSpace($Notes)) {
+            $buildNotes = $Notes
+        }
+        if (-not [string]::IsNullOrWhiteSpace($buildNotes)) {
+            & $BuildScript -Clean -OutputDir $ArtifactsDir -Notes $buildNotes
+        } else {
+            & $BuildScript -Clean -OutputDir $ArtifactsDir
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "Build script failed with exit code $LASTEXITCODE"
         }

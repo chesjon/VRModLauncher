@@ -101,3 +101,26 @@ export interface UevrConnectionState {
   gamePath: string;
   commandThreadId: number;
 }
+
+export interface LauncherInfo {
+  version: string;
+  installMode: "installed" | "portable" | "dev";
+  exePath: string;
+  repo: string;
+}
+
+export interface LauncherReleaseInfo {
+  tag: string;
+  version: string;
+  name: string;
+  body: string;
+  publishedAt: string;
+  prerelease: boolean;
+  setupUrl: string | null;
+  setupAssetName: string | null;
+  setupSizeBytes: number;
+  portableUrl: string | null;
+  portableAssetName: string | null;
+  portableSizeBytes: number;
+  sha256sumsUrl: string | null;
+}

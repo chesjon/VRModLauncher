@@ -4,6 +4,7 @@ mod launcher;
 mod releases;
 mod shared_mem;
 mod steam;
+mod updater;
 
 use catalog::{
     load_catalog, load_settings, save_settings, unreal_vr_mod_dir, AppSettings, GameDefinition,
@@ -18,6 +19,7 @@ use serde::Serialize;
 use shared_mem::{read_uevr_connection, send_uevr_command, UevrConnectionState};
 use std::path::PathBuf;
 use tauri::AppHandle;
+use updater::{LauncherInfo, LauncherReleaseInfo};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,11 +234,45 @@ fn restart_as_admin(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn get_launcher_info() -> LauncherInfo {
+    updater::get_launcher_info()
+}
+
+#[tauri::command]
+async fn get_launcher_releases() -> Result<Vec<LauncherReleaseInfo>, String> {
+    updater::fetch_launcher_releases().await
+}
+
+#[tauri::command]
+async fn install_launcher_release(
+    app: AppHandle,
+    tag: String,
+    download_url: String,
+    asset_name: String,
+    sha256sums_url: Option<String>,
+    use_portable_swap: bool,
+) -> Result<(), String> {
+    updater::install_launcher_release(
+        &app,
+        &tag,
+        &download_url,
+        &asset_name,
+        sha256sums_url.as_deref(),
+        use_portable_swap,
+    )
+    .await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    updater::cleanup_after_update();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_app_state,
             update_game_settings,
@@ -255,6 +291,9 @@ pub fn run() {
             send_uevr_quit,
             open_profile_folder,
             restart_as_admin,
+            get_launcher_info,
+            get_launcher_releases,
+            install_launcher_release,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VR Launcher");
