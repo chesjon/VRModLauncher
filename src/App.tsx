@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -21,6 +22,7 @@ import type {
   AppSettings,
   DownloadProgress,
   GameStatusBundle,
+  InstalledModStatus,
   LaunchEvent,
   ModReleaseInfo,
   UevrConnectionState,
@@ -50,6 +52,93 @@ function formatBytes(bytes: number): string {
     i++;
   }
   return `${val.toFixed(1)} ${units[i]}`;
+}
+
+function formatShortDate(iso: string | null | undefined): string {
+  if (!iso) return "";
+  return iso.split("T")[0] ?? "";
+}
+
+function parseSemver(tag: string | null | undefined): [number, number, number] | null {
+  if (!tag) return null;
+  const match = tag.trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?/i);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)];
+}
+
+function compareSemver(a: [number, number, number], b: [number, number, number]): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
+}
+
+interface ModUpdateInfo {
+  status: "not_installed" | "up_to_date" | "update_available" | "installed";
+  installedVersion: string | null;
+  latestRelease: ModReleaseInfo | null;
+  updateAvailable: boolean;
+}
+
+function getModUpdateInfo(
+  modStatus: InstalledModStatus,
+  releases: ModReleaseInfo[]
+): ModUpdateInfo {
+  const latestRelease = releases.find((m) => !m.prerelease) ?? releases[0] ?? null;
+  if (!modStatus.profileExists) {
+    return {
+      status: "not_installed",
+      installedVersion: null,
+      latestRelease,
+      updateAvailable: false,
+    };
+  }
+
+  const installedVersion = modStatus.installedVersion ?? "Installed";
+  if (!latestRelease) {
+    return {
+      status: "installed",
+      installedVersion,
+      latestRelease: null,
+      updateAvailable: false,
+    };
+  }
+
+  if (installedVersion.trim().toLowerCase() === latestRelease.tag.trim().toLowerCase()) {
+    return {
+      status: "up_to_date",
+      installedVersion,
+      latestRelease,
+      updateAvailable: false,
+    };
+  }
+
+  const latestVer = parseSemver(latestRelease.tag);
+  const installedVer = parseSemver(installedVersion);
+  if (latestVer && installedVer) {
+    const cmp = compareSemver(latestVer, installedVer);
+    if (cmp > 0) {
+      return {
+        status: "update_available",
+        installedVersion,
+        latestRelease,
+        updateAvailable: true,
+      };
+    }
+    return {
+      status: "up_to_date",
+      installedVersion,
+      latestRelease,
+      updateAvailable: false,
+    };
+  }
+
+  // Installed profile exists without a semver tag (e.g. "Existing profile" or local zip)
+  return {
+    status: "update_available",
+    installedVersion,
+    latestRelease,
+    updateAvailable: true,
+  };
 }
 
 function PillToggle({
@@ -88,10 +177,11 @@ export default function App() {
   const [loadingUevr, setLoadingUevr] = useState(false);
   const [uevrError, setUevrError] = useState<string | null>(null);
 
-  const [modReleases, setModReleases] = useState<ModReleaseInfo[]>([]);
+  const [modReleasesByGame, setModReleasesByGame] = useState<Record<string, ModReleaseInfo[]>>({});
+  const [loadingModsByGame, setLoadingModsByGame] = useState<Record<string, boolean>>({});
+  const [modErrorByGame, setModErrorByGame] = useState<Record<string, string | null>>({});
   const [selectedModTag, setSelectedModTag] = useState<string>("");
-  const [loadingMods, setLoadingMods] = useState(false);
-  const [modError, setModError] = useState<string | null>(null);
+  const fetchedModGamesRef = useRef<Set<string>>(new Set());
 
   const [downloadProg, setDownloadProg] = useState<DownloadProgress | null>(null);
   const [launchStatus, setLaunchStatus] = useState<LaunchEvent | null>(null);
@@ -153,25 +243,21 @@ export default function App() {
     }
   }, []);
 
-  const loadModList = useCallback(async (repo: string | null) => {
+  const loadModList = useCallback(async (gameId: string, repo: string | null) => {
     if (!repo) {
-      setModReleases([]);
-      setSelectedModTag("");
-      setModError(null);
+      setModReleasesByGame((prev) => ({ ...prev, [gameId]: [] }));
+      setModErrorByGame((prev) => ({ ...prev, [gameId]: null }));
       return;
     }
-    setLoadingMods(true);
-    setModError(null);
+    setLoadingModsByGame((prev) => ({ ...prev, [gameId]: true }));
+    setModErrorByGame((prev) => ({ ...prev, [gameId]: null }));
     try {
       const list = await invoke<ModReleaseInfo[]>("get_mod_releases", { repo });
-      setModReleases(list);
-      setSelectedModTag(list[0]?.tag ?? "");
+      setModReleasesByGame((prev) => ({ ...prev, [gameId]: list }));
     } catch (e) {
-      setModError(String(e));
-      setModReleases([]);
-      setSelectedModTag("");
+      setModErrorByGame((prev) => ({ ...prev, [gameId]: String(e) }));
     } finally {
-      setLoadingMods(false);
+      setLoadingModsByGame((prev) => ({ ...prev, [gameId]: false }));
     }
   }, []);
 
@@ -205,9 +291,26 @@ export default function App() {
     };
   }, [refreshState, loadUevrList, addLog]);
 
+  // Auto-check GitHub mod releases for all enabled games on startup so update badges appear on the Library view
+  useEffect(() => {
+    for (const b of bundles) {
+      if (b.game.disabled || !b.game.modGithubRepo) continue;
+      if (!fetchedModGamesRef.current.has(b.game.id)) {
+        fetchedModGamesRef.current.add(b.game.id);
+        loadModList(b.game.id, b.game.modGithubRepo);
+      }
+    }
+  }, [bundles, loadModList]);
+
   useEffect(() => {
     if (activeBundle) {
-      loadModList(activeBundle.game.modGithubRepo);
+      if (
+        activeBundle.game.modGithubRepo &&
+        !modReleasesByGame[activeBundle.game.id] &&
+        !loadingModsByGame[activeBundle.game.id]
+      ) {
+        loadModList(activeBundle.game.id, activeBundle.game.modGithubRepo);
+      }
       const effectiveTag =
         activeBundle.settings.selectedUevrTag ??
         activeBundle.game.recommendedUevrTag ??
@@ -217,6 +320,23 @@ export default function App() {
       setShowCustomMod(false);
     }
   }, [activeBundle?.game.id, activeBundle?.game.modGithubRepo, loadModList]);
+
+  const modReleases = useMemo(
+    () => (activeBundle ? modReleasesByGame[activeBundle.game.id] ?? [] : []),
+    [activeBundle, modReleasesByGame]
+  );
+
+  const loadingMods = activeBundle ? Boolean(loadingModsByGame[activeBundle.game.id]) : false;
+  const modError = activeBundle ? modErrorByGame[activeBundle.game.id] ?? null : null;
+
+  useEffect(() => {
+    if (!activeBundle) return;
+    if (modReleases.length === 0) {
+      setSelectedModTag("");
+    } else if (!modReleases.some((r) => r.tag === selectedModTag)) {
+      setSelectedModTag(modReleases[0].tag);
+    }
+  }, [activeBundle?.game.id, modReleases, selectedModTag]);
 
   const saveGameSettings = async (
     patch: Partial<UserGameSettings>,
@@ -273,10 +393,15 @@ export default function App() {
     activeBundle?.game.defaultRuntime ??
     "openxr";
 
-  const recommendedModRelease = useMemo(
-    () => modReleases.find((m) => !m.prerelease) ?? modReleases[0] ?? null,
-    [modReleases]
+  const activeModUpdate = useMemo(
+    () =>
+      activeBundle
+        ? getModUpdateInfo(activeBundle.modStatus, modReleases)
+        : null,
+    [activeBundle, modReleases]
   );
+
+  const recommendedModRelease = activeModUpdate?.latestRelease ?? null;
 
   const selectedModRelease = useMemo(
     () => modReleases.find((m) => m.tag === selectedModTag) ?? null,
@@ -352,7 +477,9 @@ export default function App() {
         versionLabel: rel.tag,
         downloadUrl: rel.downloadUrl,
       });
-      addLog(`Mod ${rel.tag} installed into ${activeBundle.game.profileFolderName}!`);
+      addLog(
+        `Mod ${rel.tag} cleanly installed into ${activeBundle.game.profileFolderName} (user settings preserved)!`
+      );
       await refreshState();
     } catch (e) {
       setErrorBanner(String(e));
@@ -412,7 +539,7 @@ export default function App() {
           const freshMods = await invoke<ModReleaseInfo[]>("get_mod_releases", {
             repo: activeBundle.game.modGithubRepo,
           });
-          setModReleases(freshMods);
+          setModReleasesByGame((prev) => ({ ...prev, [activeBundle.game.id]: freshMods }));
           targetMod = freshMods.find((m) => !m.prerelease) ?? freshMods[0] ?? null;
           if (targetMod) setSelectedModTag(targetMod.tag);
         }
@@ -657,10 +784,16 @@ export default function App() {
               {bundles.map((b) => {
                 const art = getGameVisual(b.game.id);
                 const isDisabled = Boolean(b.game.disabled);
+                const tileModInfo = getModUpdateInfo(
+                  b.modStatus,
+                  modReleasesByGame[b.game.id] ?? []
+                );
                 return (
                   <div
                     key={b.game.id}
-                    className={`game-tile ${isDisabled ? "disabled" : ""}`}
+                    className={`game-tile ${isDisabled ? "disabled" : ""} ${
+                      !isDisabled && tileModInfo.updateAvailable ? "has-update" : ""
+                    }`}
                     role="button"
                     aria-disabled={isDisabled}
                     tabIndex={isDisabled ? -1 : 0}
@@ -684,29 +817,49 @@ export default function App() {
                     )}
                     <div className="game-tile-scrim" />
 
-                    {/* Top status badges (only shown when relevant) */}
+                    {/* Top status badges */}
                     <div className="game-tile-badges">
-                      <div>
+                      <div className="tile-badge-group">
                         {!isDisabled &&
-                          b.modStatus.profileExists &&
-                          b.modStatus.installedVersion && (
-                            <span className="badge badge-teal">
-                              Mod {b.modStatus.installedVersion}
+                          (tileModInfo.installedVersion ? (
+                            <span
+                              className={`badge badge-glass ${
+                                tileModInfo.status === "up_to_date"
+                                  ? "badge-green"
+                                  : tileModInfo.updateAvailable
+                                  ? "badge-amber"
+                                  : "badge-teal"
+                              }`}
+                            >
+                              {tileModInfo.status === "up_to_date" && (
+                                <CheckCircle2 size={11} />
+                              )}
+                              Installed {tileModInfo.installedVersion}
                             </span>
-                          )}
+                          ) : (
+                            <span className="badge badge-glass badge-neutral">
+                              Mod Not Installed
+                            </span>
+                          ))}
                       </div>
-                      <div>
+                      <div className="tile-badge-group">
                         {isDisabled ? (
-                          <span className="badge badge-neutral">Coming Soon</span>
+                          <span className="badge badge-glass badge-neutral">Coming Soon</span>
                         ) : (
                           <>
+                            {tileModInfo.updateAvailable && tileModInfo.latestRelease && (
+                              <span className="badge badge-update">
+                                <ArrowUpCircle size={12} />
+                                Update {tileModInfo.latestRelease.tag}
+                              </span>
+                            )}
                             {b.processInjected && (
-                              <span className="badge badge-green">
+                              <span className="badge badge-glass badge-green">
                                 <span className="status-dot green" /> VR Active
                               </span>
                             )}
                             {b.processRunning && !b.processInjected && (
-                              <span className="badge badge-amber">
+                              <span className="badge badge-glass badge-amber">
                                 <span className="status-dot amber" /> Running
                               </span>
                             )}
@@ -727,8 +880,16 @@ export default function App() {
                           b.game.name
                         )}
                       </h2>
-                      <span className={`tile-cta ${isDisabled ? "tile-cta-disabled" : ""}`}>
-                        {isDisabled ? "Disabled" : "Configure & Launch"}
+                      <span
+                        className={`tile-cta ${isDisabled ? "tile-cta-disabled" : ""} ${
+                          !isDisabled && tileModInfo.updateAvailable ? "tile-cta-update" : ""
+                        }`}
+                      >
+                        {isDisabled
+                          ? "Disabled"
+                          : tileModInfo.updateAvailable && tileModInfo.latestRelease
+                          ? `Update Available (${tileModInfo.latestRelease.tag})`
+                          : "Configure & Launch"}
                       </span>
                     </div>
                   </div>
@@ -777,11 +938,35 @@ export default function App() {
                     </h1>
                     <div className="hero-badges">
                       {activeBundle.modStatus.profileExists ? (
-                        <span className="badge badge-teal">
-                          VR Mod {activeBundle.modStatus.installedVersion ?? "Installed"}
+                        <span
+                          className={`badge ${
+                            activeModUpdate?.status === "up_to_date"
+                              ? "badge-green"
+                              : activeModUpdate?.updateAvailable
+                              ? "badge-amber"
+                              : "badge-teal"
+                          }`}
+                        >
+                          {activeModUpdate?.status === "up_to_date" && (
+                            <CheckCircle2 size={12} />
+                          )}
+                          Installed: {activeBundle.modStatus.installedVersion ?? "Installed"}
                         </span>
                       ) : (
                         <span className="badge badge-amber">VR Mod Not Installed</span>
+                      )}
+
+                      {activeModUpdate?.updateAvailable && activeModUpdate.latestRelease && (
+                        <span className="badge badge-update">
+                          <ArrowUpCircle size={12} />
+                          Update Available: {activeModUpdate.latestRelease.tag}
+                        </span>
+                      )}
+
+                      {activeModUpdate?.status === "up_to_date" && (
+                        <span className="badge badge-green">
+                          <CheckCircle2 size={12} /> Up to Date
+                        </span>
                       )}
 
                       {activeBundle.processInjected && (
@@ -835,6 +1020,12 @@ export default function App() {
                       const missingHint =
                         missing.length > 0 ? `Requires ${missing.join(" & ")}` : null;
 
+                      const showUpdateBtn =
+                        !showSetupBtn &&
+                        Boolean(
+                          activeModUpdate?.updateAvailable && activeModUpdate.latestRelease
+                        );
+
                       return (
                         <div className="hero-launch-stack">
                           <div className="hero-action-row">
@@ -851,6 +1042,21 @@ export default function App() {
                               >
                                 <Download size={15} />
                                 {setupBtnLabel}
+                              </button>
+                            )}
+                            {showUpdateBtn && activeModUpdate?.latestRelease && (
+                              <button
+                                className="btn-update-vr"
+                                disabled={busyInstall || busyLaunch}
+                                title="Clean-replace mod files with the latest release while preserving your saved settings"
+                                onClick={() =>
+                                  handleInstallModRelease(activeModUpdate.latestRelease)
+                                }
+                              >
+                                <ArrowUpCircle size={15} />
+                                {busyInstall
+                                  ? "Updating..."
+                                  : `Update Mod (${activeModUpdate.latestRelease.tag})`}
                               </button>
                             )}
                             {isRunningUninjected ? (
@@ -930,6 +1136,39 @@ export default function App() {
                 </div>
               </div>
             )}
+
+            {activeModUpdate?.updateAvailable &&
+              activeModUpdate.latestRelease &&
+              !downloadProg && (
+                <div className="alert alert-update">
+                  <ArrowUpCircle size={18} style={{ flexShrink: 0 }} />
+                  <div className="update-banner-body">
+                    <div className="update-banner-title">
+                      Mod Update Available:{" "}
+                      <span className="mono">{activeModUpdate.installedVersion}</span>
+                      {" → "}
+                      <span className="mono">{activeModUpdate.latestRelease.tag}</span>
+                    </div>
+                    <div className="update-banner-sub">
+                      {formatShortDate(activeModUpdate.latestRelease.publishedAt) && (
+                        <>
+                          {formatShortDate(activeModUpdate.latestRelease.publishedAt)} •{" "}
+                        </>
+                      )}
+                      {formatBytes(activeModUpdate.latestRelease.sizeBytes)} • Clean replace
+                      removes obsolete files while preserving your saved settings.
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-cyan"
+                    disabled={busyInstall || busyLaunch}
+                    onClick={() => handleInstallModRelease(activeModUpdate.latestRelease)}
+                  >
+                    <Download size={14} />
+                    {busyInstall ? "Updating..." : `Update to ${activeModUpdate.latestRelease.tag}`}
+                  </button>
+                </div>
+              )}
 
             {launchStatus && !downloadProg && (
               <div className="alert alert-info">
@@ -1102,18 +1341,26 @@ export default function App() {
                 <div className="card-header">
                   <h2 className="card-title">VR Mod Profile</h2>
                   <div className="row">
-                    {activeBundle.modStatus.profileExists ? (
-                      <span className="badge badge-teal">
-                        {activeBundle.modStatus.installedVersion ?? "Installed"}
+                    {activeModUpdate?.updateAvailable ? (
+                      <span className="badge badge-update">
+                        <ArrowUpCircle size={12} /> Update Available
                       </span>
+                    ) : activeModUpdate?.status === "up_to_date" ? (
+                      <span className="badge badge-green">
+                        <CheckCircle2 size={12} /> Up to Date
+                      </span>
+                    ) : activeBundle.modStatus.profileExists ? (
+                      <span className="badge badge-teal">Installed</span>
                     ) : (
                       <span className="badge badge-amber">Not Installed</span>
                     )}
                     {activeBundle.game.modGithubRepo && (
                       <button
                         className="btn btn-icon"
-                        title="Refresh Mod Releases"
-                        onClick={() => loadModList(activeBundle.game.modGithubRepo)}
+                        title="Check for Mod Updates"
+                        onClick={() =>
+                          loadModList(activeBundle.game.id, activeBundle.game.modGithubRepo)
+                        }
                         disabled={loadingMods}
                       >
                         <RefreshCw size={13} />
@@ -1122,12 +1369,49 @@ export default function App() {
                   </div>
                 </div>
 
+                <div className="setting-row">
+                  <span className="setting-label">Installed Version</span>
+                  <div className="row" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+                    {activeBundle.modStatus.profileExists ? (
+                      <>
+                        <span
+                          className={`badge mono ${
+                            activeModUpdate?.status === "up_to_date"
+                              ? "badge-green"
+                              : activeModUpdate?.updateAvailable
+                              ? "badge-amber"
+                              : "badge-teal"
+                          }`}
+                        >
+                          {activeBundle.modStatus.installedVersion ?? "Installed"}
+                        </span>
+                        {activeBundle.modStatus.source === "local" && (
+                          <span className="badge badge-neutral">Local .zip</span>
+                        )}
+                        {activeBundle.modStatus.source === "existing" && (
+                          <span className="badge badge-neutral">Manual</span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="badge badge-amber">Not Installed</span>
+                    )}
+                  </div>
+                </div>
+
                 {recommendedModRelease ? (
                   <div className="setting-row">
-                    <span className="setting-label">Recommended Version</span>
-                    <span className="badge badge-teal">
-                      {recommendedModRelease.tag} ({formatBytes(recommendedModRelease.sizeBytes)})
-                    </span>
+                    <span className="setting-label">Latest Release</span>
+                    <div className="row" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      <span className="badge badge-teal mono">
+                        {recommendedModRelease.tag}
+                      </span>
+                      <span className="muted">
+                        {formatBytes(recommendedModRelease.sizeBytes)}
+                        {formatShortDate(recommendedModRelease.publishedAt)
+                          ? ` • ${formatShortDate(recommendedModRelease.publishedAt)}`
+                          : ""}
+                      </span>
+                    </div>
                   </div>
                 ) : (
                   <div className="muted" style={{ padding: "4px 0" }}>
@@ -1144,13 +1428,17 @@ export default function App() {
                 <div className="row" style={{ flexWrap: "wrap" }}>
                   {recommendedModRelease &&
                     (!activeBundle.modStatus.profileExists ||
-                      activeBundle.modStatus.installedVersion !== recommendedModRelease.tag) && (
+                      activeModUpdate?.updateAvailable) && (
                       <button
                         className="btn btn-cyan"
                         disabled={busyInstall}
                         onClick={() => handleInstallModRelease(recommendedModRelease)}
                       >
-                        <Download size={14} />
+                        {activeBundle.modStatus.profileExists ? (
+                          <ArrowUpCircle size={14} />
+                        ) : (
+                          <Download size={14} />
+                        )}
                         {activeBundle.modStatus.profileExists
                           ? `Update to ${recommendedModRelease.tag}`
                           : `Download ${recommendedModRelease.tag}`}
@@ -1181,6 +1469,11 @@ export default function App() {
                       {showCustomMod ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                     </button>
                   )}
+                </div>
+
+                <div className="muted" style={{ fontSize: 11.5 }}>
+                  Updates perform a clean replace to remove outdated files while preserving your
+                  saved mod settings.
                 </div>
 
                 {showCustomMod && modReleases.length > 0 && (

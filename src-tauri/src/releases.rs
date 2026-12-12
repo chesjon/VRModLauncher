@@ -734,27 +734,148 @@ pub async fn download_and_install_mod(
     Ok(status)
 }
 
-pub fn install_mod_from_zip_path(
-    game: &GameDefinition,
-    zip_path: &Path,
-    version_label: &str,
-    source: &str,
-) -> Result<InstalledModStatus, String> {
-    let profile_dir = unreal_vr_mod_dir()?.join(&game.profile_folder_name);
-    fs::create_dir_all(&profile_dir)
-        .map_err(|e| format!("Failed to create profile directory: {e}"))?;
-
-    // Back up preserved files (e.g. data/insurgency-config.json) in memory
-    let mut preserved: HashMap<String, Vec<u8>> = HashMap::new();
-    for rel in &game.preserved_profile_files {
-        let full = profile_dir.join(rel);
-        if full.exists() {
-            if let Ok(bytes) = fs::read(&full) {
-                preserved.insert(rel.clone(), bytes);
+fn collect_preserved_files(
+    profile_dir: &Path,
+    preserved_paths: &[String],
+) -> HashMap<PathBuf, Vec<u8>> {
+    fn collect_dir_recursive(base: &Path, dir: &Path, out: &mut HashMap<PathBuf, Vec<u8>>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_dir_recursive(base, &path, out);
+                } else if path.is_file() {
+                    if let (Ok(rel), Ok(bytes)) = (path.strip_prefix(base), fs::read(&path)) {
+                        out.insert(rel.to_path_buf(), bytes);
+                    }
+                }
             }
         }
     }
 
+    let mut preserved = HashMap::new();
+    if !profile_dir.is_dir() {
+        return preserved;
+    }
+    for rel in preserved_paths {
+        let rel_path = PathBuf::from(rel);
+        let full = profile_dir.join(&rel_path);
+        if full.is_file() {
+            if let Ok(bytes) = fs::read(&full) {
+                preserved.insert(rel_path, bytes);
+            }
+        } else if full.is_dir() {
+            collect_dir_recursive(profile_dir, &full, &mut preserved);
+        }
+    }
+    preserved
+}
+
+fn clear_dir_contents(dir: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read directory {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read directory entry: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            fs::remove_dir_all(&path).map_err(|e| {
+                format!(
+                    "Failed to remove old folder {} (is the game or another app using it?): {e}",
+                    path.display()
+                )
+            })?;
+        } else {
+            fs::remove_file(&path).map_err(|e| {
+                format!(
+                    "Failed to remove old file {} (is the game or another app using it?): {e}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn move_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed to create destination dir {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("Failed to read staging dir {}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read staging entry: {e}"))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        fs::rename(&from, &to).map_err(|e| {
+            format!(
+                "Failed to move {} into {}: {e}",
+                from.display(),
+                dst.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn replace_profile_dir_from_staging(profile_dir: &Path, staging_dir: &Path) -> Result<(), String> {
+    let parent = profile_dir
+        .parent()
+        .ok_or_else(|| "Invalid profile directory path".to_string())?;
+    let folder_name = profile_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("profile");
+
+    if !profile_dir.exists() {
+        return fs::rename(staging_dir, profile_dir)
+            .map_err(|e| format!("Failed to move staged mod into profile directory: {e}"));
+    }
+
+    // Prefer an atomic directory swap so the profile is never left half-written.
+    let backup_dir = parent.join(format!(".vrlauncher-backup-{folder_name}"));
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+
+    match fs::rename(profile_dir, &backup_dir) {
+        Ok(()) => match fs::rename(staging_dir, profile_dir) {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&backup_dir);
+                Ok(())
+            }
+            Err(e) => {
+                // Roll back so the user does not lose their existing profile
+                let _ = fs::rename(&backup_dir, profile_dir);
+                Err(format!(
+                    "Failed to finalize mod profile swap (previous profile restored): {e}"
+                ))
+            }
+        },
+        Err(_) => {
+            // Fallback when the profile folder itself is held open (e.g. Windows Explorer):
+            // wipe all children inside profile_dir and move the staged contents in.
+            clear_dir_contents(profile_dir)?;
+            move_dir_contents(staging_dir, profile_dir)?;
+            let _ = fs::remove_dir_all(staging_dir);
+            Ok(())
+        }
+    }
+}
+
+fn install_mod_from_zip_to_dir(
+    profile_dir: &Path,
+    profile_folder_name: &str,
+    preserved_profile_files: &[String],
+    zip_path: &Path,
+    version_label: &str,
+    source: &str,
+) -> Result<(), String> {
+    let parent = profile_dir
+        .parent()
+        .ok_or_else(|| "Invalid profile directory path".to_string())?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create UnrealVRMod parent directory: {e}"))?;
+
+    // Open and validate the zip archive before touching the existing profile
     let file = File::open(zip_path).map_err(|e| format!("Failed to open mod zip: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Invalid mod zip archive: {e}"))?;
@@ -781,7 +902,7 @@ pub fn install_mod_from_zip_path(
         if !has_root_file && top_dirs.len() == 1 {
             let only = top_dirs.into_iter().next().unwrap();
             let lower = only.to_ascii_lowercase();
-            let expected = game.profile_folder_name.to_ascii_lowercase();
+            let expected = profile_folder_name.to_ascii_lowercase();
             // Strip if it matches profile folder or is clearly a wrapper (not plugins/scripts/data/uobjecthook)
             if lower == expected
                 || (!matches!(
@@ -798,57 +919,258 @@ pub fn install_mod_from_zip_path(
         }
     };
 
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("Failed to read mod zip entry: {e}"))?;
-        let Some(raw_rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
-        };
+    // Back up user settings files before replacing the profile
+    let preserved = collect_preserved_files(profile_dir, preserved_profile_files);
 
-        let rel_path = if let Some(ref prefix) = strip_prefix {
-            match raw_rel.strip_prefix(prefix) {
-                Ok(stripped) if !stripped.as_os_str().is_empty() => stripped.to_path_buf(),
-                _ => continue,
+    // Extract into a clean sibling staging directory so we perform a full replace
+    // without leaving stale files behind, and without risking data loss if extraction fails.
+    let staging_dir = parent.join(format!(
+        ".vrlauncher-staging-{}",
+        sanitize_tag(profile_folder_name)
+    ));
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("Failed to create staging directory: {e}"))?;
+
+    let extract_result: Result<(), String> = (|| {
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("Failed to read mod zip entry: {e}"))?;
+            let Some(raw_rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+
+            let rel_path = if let Some(ref prefix) = strip_prefix {
+                match raw_rel.strip_prefix(prefix) {
+                    Ok(stripped) if !stripped.as_os_str().is_empty() => stripped.to_path_buf(),
+                    _ => continue,
+                }
+            } else {
+                raw_rel
+            };
+
+            let out_path = staging_dir.join(&rel_path);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path)
+                    .map_err(|e| format!("Failed to create dir: {e}"))?;
+            } else {
+                if let Some(out_parent) = out_path.parent() {
+                    fs::create_dir_all(out_parent)
+                        .map_err(|e| format!("Failed to create parent dir: {e}"))?;
+                }
+                let mut out_file = File::create(&out_path)
+                    .map_err(|e| format!("Failed to write {}: {e}", out_path.display()))?;
+                io::copy(&mut entry, &mut out_file)
+                    .map_err(|e| format!("Failed to extract {}: {e}", out_path.display()))?;
             }
-        } else {
-            raw_rel
-        };
+        }
 
-        let out_path = profile_dir.join(&rel_path);
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path)
-                .map_err(|e| format!("Failed to create dir: {e}"))?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create parent dir: {e}"))?;
+        // Restore preserved user settings into the staged profile (never overwrite user settings)
+        for (rel, bytes) in &preserved {
+            let full = staging_dir.join(rel);
+            if let Some(out_parent) = full.parent() {
+                fs::create_dir_all(out_parent)
+                    .map_err(|e| format!("Failed to create preserved config dir: {e}"))?;
             }
-            let mut out_file = File::create(&out_path)
-                .map_err(|e| format!("Failed to write {}: {e}", out_path.display()))?;
-            io::copy(&mut entry, &mut out_file)
-                .map_err(|e| format!("Failed to extract {}: {e}", out_path.display()))?;
+            fs::write(&full, bytes)
+                .map_err(|e| format!("Failed to restore user settings {}: {e}", rel.display()))?;
         }
+
+        // Write version marker
+        let marker = VersionMarker {
+            version: version_label.to_string(),
+            source: source.to_string(),
+            installed_at: format!("{:?}", std::time::SystemTime::now()),
+        };
+        let json = serde_json::to_string_pretty(&marker)
+            .map_err(|e| format!("Failed to serialize version marker: {e}"))?;
+        fs::write(staging_dir.join(".vrlauncher-version.json"), json)
+            .map_err(|e| format!("Failed to write version marker: {e}"))?;
+
+        Ok(())
+    })();
+
+    if let Err(err) = extract_result {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
     }
 
-    // Restore preserved user config files
-    for (rel, bytes) in preserved {
-        let full = profile_dir.join(&rel);
-        if let Some(parent) = full.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&full, bytes);
+    if let Err(err) = replace_profile_dir_from_staging(profile_dir, &staging_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
     }
 
-    // Write version marker
-    let marker = VersionMarker {
-        version: version_label.to_string(),
-        source: source.to_string(),
-        installed_at: format!("{:?}", std::time::SystemTime::now()),
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&marker) {
-        let _ = fs::write(profile_dir.join(".vrlauncher-version.json"), json);
+    Ok(())
+}
+
+pub fn install_mod_from_zip_path(
+    game: &GameDefinition,
+    zip_path: &Path,
+    version_label: &str,
+    source: &str,
+) -> Result<InstalledModStatus, String> {
+    if crate::injector::probe_target_process(&game.target_process_name).is_some() {
+        return Err(format!(
+            "Cannot update mod while {} is running. Please close the game first.",
+            game.name
+        ));
     }
+
+    let profile_dir = unreal_vr_mod_dir()?.join(&game.profile_folder_name);
+    install_mod_from_zip_to_dir(
+        &profile_dir,
+        &game.profile_folder_name,
+        &game.preserved_profile_files,
+        zip_path,
+        version_label,
+        source,
+    )?;
 
     get_installed_mod_status(game)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use zip::write::SimpleFileOptions;
+
+    fn make_temp_test_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vrlauncher-test-{name}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn create_zip(zip_path: &Path, files: &[(&str, &str)]) {
+        let file = File::create(zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for (path, content) in files {
+            writer.start_file(*path, opts).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn full_replace_removes_stale_files_and_preserves_user_settings() {
+        let root = make_temp_test_dir("replace");
+        let profile_dir = root.join("InsurgencyClient-Win64-Shipping");
+        fs::create_dir_all(profile_dir.join("scripts/old_dir")).unwrap();
+        fs::create_dir_all(profile_dir.join("data/bodyrig")).unwrap();
+
+        // Pre-existing stale files and user settings
+        fs::write(profile_dir.join("scripts/old_script.lua"), "old").unwrap();
+        fs::write(profile_dir.join("scripts/old_dir/obsolete.lua"), "obsolete").unwrap();
+        fs::write(
+            profile_dir.join("data/insurgency-config.json"),
+            r#"{"PlayerHeight": 190.0}"#,
+        )
+        .unwrap();
+        fs::write(
+            profile_dir.join("data/bodyrig/custom.json"),
+            r#"{"custom": true}"#,
+        )
+        .unwrap();
+
+        // New mod zip ships a default insurgency-config.json and new scripts,
+        // but does NOT include old_script.lua, old_dir, or data/bodyrig/custom.json
+        let zip_path = root.join("mod-v0.2.7.zip");
+        create_zip(
+            &zip_path,
+            &[
+                ("scripts/new_script.lua", "new"),
+                ("data/insurgency-config.json", r#"{"PlayerHeight": 175.0}"#),
+                ("config.txt", "VR_RenderingMethod=0"),
+            ],
+        );
+
+        let preserved = vec![
+            "data/insurgency-config.json".to_string(),
+            "data/bodyrig/custom.json".to_string(),
+        ];
+
+        install_mod_from_zip_to_dir(
+            &profile_dir,
+            "InsurgencyClient-Win64-Shipping",
+            &preserved,
+            &zip_path,
+            "v0.2.7",
+            "github",
+        )
+        .unwrap();
+
+        // Stale files and folders must be gone
+        assert!(!profile_dir.join("scripts/old_script.lua").exists());
+        assert!(!profile_dir.join("scripts/old_dir").exists());
+
+        // New files must be present
+        assert_eq!(
+            fs::read_to_string(profile_dir.join("scripts/new_script.lua")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            fs::read_to_string(profile_dir.join("config.txt")).unwrap(),
+            "VR_RenderingMethod=0"
+        );
+
+        // User settings must NOT have been overwritten by zip defaults
+        assert_eq!(
+            fs::read_to_string(profile_dir.join("data/insurgency-config.json")).unwrap(),
+            r#"{"PlayerHeight": 190.0}"#
+        );
+        // Preserved user settings not in zip must still survive
+        assert_eq!(
+            fs::read_to_string(profile_dir.join("data/bodyrig/custom.json")).unwrap(),
+            r#"{"custom": true}"#
+        );
+
+        // Version marker updated
+        let marker: VersionMarker = serde_json::from_str(
+            &fs::read_to_string(profile_dir.join(".vrlauncher-version.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(marker.version, "v0.2.7");
+        assert_eq!(marker.source, "github");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_zip_leaves_existing_profile_intact() {
+        let root = make_temp_test_dir("corrupt");
+        let profile_dir = root.join("SpeciesUnknown-Win64-Shipping");
+        fs::create_dir_all(profile_dir.join("data")).unwrap();
+        fs::write(
+            profile_dir.join("data/speciesunknown-v2-config.json"),
+            r#"{"keep": true}"#,
+        )
+        .unwrap();
+
+        let bad_zip = root.join("corrupt.zip");
+        fs::write(&bad_zip, "not a zip file").unwrap();
+
+        let err = install_mod_from_zip_to_dir(
+            &profile_dir,
+            "SpeciesUnknown-Win64-Shipping",
+            &["data/speciesunknown-v2-config.json".to_string()],
+            &bad_zip,
+            "v0.2.0",
+            "github",
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            fs::read_to_string(profile_dir.join("data/speciesunknown-v2-config.json")).unwrap(),
+            r#"{"keep": true}"#
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -97,7 +97,10 @@ pub fn default_games() -> Vec<GameDefinition> {
             nullify_vr_plugins: false,
             default_runtime: "openxr".to_string(),
             inject_delay_ms: 2000,
-            preserved_profile_files: vec!["data/insurgency-config.json".to_string()],
+            preserved_profile_files: vec![
+                "data/insurgency-config.json".to_string(),
+                "data/bodyrig/custom.json".to_string(),
+            ],
             notes: Some(
                 "Launches with -eac-nop-loaded (EAC bypassed) for Local Play and custom VR servers."
                     .to_string(),
@@ -122,7 +125,10 @@ pub fn default_games() -> Vec<GameDefinition> {
             nullify_vr_plugins: false,
             default_runtime: "openxr".to_string(),
             inject_delay_ms: 2500,
-            preserved_profile_files: vec!["data/readyornot-v2-config.json".to_string()],
+            preserved_profile_files: vec![
+                "data/readyornot-v2-config.json".to_string(),
+                "data/bodyrig/custom.json".to_string(),
+            ],
             notes: Some(
                 "Supports DX11 & DX12. Use -dx11 in Launch Arguments if DX12 exhibits headset stutter."
                     .to_string(),
@@ -149,7 +155,10 @@ pub fn default_games() -> Vec<GameDefinition> {
             nullify_vr_plugins: false,
             default_runtime: "openxr".to_string(),
             inject_delay_ms: 2500,
-            preserved_profile_files: vec![],
+            preserved_profile_files: vec![
+                "data/speciesunknown-v2-config.json".to_string(),
+                "data/bodyrig/custom.json".to_string(),
+            ],
             notes: Some(
                 "Unreal Engine 5 co-op survival horror. Import a local mod .zip or select a GitHub release when published."
                     .to_string(),
