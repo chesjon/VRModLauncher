@@ -53,6 +53,9 @@ pub struct UserGameSettings {
 pub struct PerfMonitorSettings {
     #[serde(default)]
     pub enabled: bool,
+    /// "head" | "left-controller" | "right-controller"
+    #[serde(default = "default_hud_anchor")]
+    pub anchor: String,
     /// "top-left" | "top-center" | "top-right" | "bottom-left" | "bottom-center" | "bottom-right"
     #[serde(default = "default_hud_position")]
     pub position: String,
@@ -62,6 +65,27 @@ pub struct PerfMonitorSettings {
     pub scale_pct: u32,
     #[serde(default = "default_hud_opacity")]
     pub opacity_pct: u32,
+    /// Controller-relative offset in millimeters (X: right, Y: up, Z: back toward wrist)
+    #[serde(default)]
+    pub ctrl_offset_x_mm: i32,
+    #[serde(default = "default_ctrl_offset_y_mm")]
+    pub ctrl_offset_y_mm: i32,
+    #[serde(default = "default_ctrl_offset_z_mm")]
+    pub ctrl_offset_z_mm: i32,
+    /// Controller-relative rotation in degrees (Pitch/Yaw/Roll)
+    #[serde(default = "default_ctrl_rot_pitch_deg")]
+    pub ctrl_rot_pitch_deg: i32,
+    #[serde(default)]
+    pub ctrl_rot_yaw_deg: i32,
+    #[serde(default)]
+    pub ctrl_rot_roll_deg: i32,
+    /// Automatically rotate HUD at controller offset to always face the headset
+    #[serde(default)]
+    pub ctrl_face_head: bool,
+}
+
+fn default_hud_anchor() -> String {
+    "head".to_string()
 }
 
 fn default_hud_position() -> String {
@@ -76,14 +100,34 @@ fn default_hud_opacity() -> u32 {
     85
 }
 
+fn default_ctrl_offset_y_mm() -> i32 {
+    70
+}
+
+fn default_ctrl_offset_z_mm() -> i32 {
+    40
+}
+
+fn default_ctrl_rot_pitch_deg() -> i32 {
+    -30
+}
+
 impl Default for PerfMonitorSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            anchor: default_hud_anchor(),
             position: default_hud_position(),
             compact_mode: false,
             scale_pct: default_hud_scale(),
             opacity_pct: default_hud_opacity(),
+            ctrl_offset_x_mm: 0,
+            ctrl_offset_y_mm: default_ctrl_offset_y_mm(),
+            ctrl_offset_z_mm: default_ctrl_offset_z_mm(),
+            ctrl_rot_pitch_deg: default_ctrl_rot_pitch_deg(),
+            ctrl_rot_yaw_deg: 0,
+            ctrl_rot_roll_deg: 0,
+            ctrl_face_head: false,
         }
     }
 }

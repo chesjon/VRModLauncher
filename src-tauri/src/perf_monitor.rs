@@ -8,7 +8,7 @@ use crate::catalog::{app_data_dir, PerfMonitorSettings};
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const EMBEDDED_LAYER_DLL: &[u8] = include_bytes!(env!("XR_PERF_LAYER_DLL_PATH"));
@@ -20,8 +20,16 @@ const OPENXR_IMPLICIT_REG_SUBKEY: &str = r"SOFTWARE\Khronos\OpenXR\1\ApiLayers\I
 
 const SHM_NAME: &str = "Local\\VRLauncherPerfHud";
 const SHM_MAGIC: u32 = 0x5652_504D; // "VRPM"
-const SHM_VERSION: u32 = 2;
+const SHM_VERSION: u32 = 4;
 const SENSOR_UNAVAILABLE: u32 = u32::MAX;
+
+const CTRL_FLAG_LEFT_DETECTED: u32 = 1 << 0;
+const CTRL_FLAG_LEFT_TRACKED: u32 = 1 << 1;
+const CTRL_FLAG_RIGHT_DETECTED: u32 = 1 << 2;
+const CTRL_FLAG_RIGHT_TRACKED: u32 = 1 << 3;
+
+const EDIT_FLAG_GRAB_READY: u32 = 1 << 0;
+const EDIT_FLAG_GRABBING: u32 = 1 << 1;
 
 #[repr(C)]
 struct PerfHudSharedMem {
@@ -30,16 +38,34 @@ struct PerfHudSharedMem {
 
     // Launcher -> Layer configuration
     enabled: AtomicU32,
+    anchor: AtomicU32,
     position: AtomicU32,
     compact_mode: AtomicU32,
     scale_pct: AtomicU32,
     opacity_pct: AtomicU32,
+    ctrl_offset_x_mm: AtomicI32,
+    ctrl_offset_y_mm: AtomicI32,
+    ctrl_offset_z_mm: AtomicI32,
+    ctrl_rot_pitch_deg: AtomicI32,
+    ctrl_rot_yaw_deg: AtomicI32,
+    ctrl_rot_roll_deg: AtomicI32,
+    ctrl_face_head: AtomicU32,
+    edit_mode: AtomicU32,
     config_seq: AtomicU32,
 
     // Layer -> Launcher live telemetry
     active: AtomicU32,
     pid: AtomicU32,
     graphics_api: AtomicU32,
+    controller_flags: AtomicU32,
+    edit_state_flags: AtomicU32,
+    edit_pose_seq: AtomicU32,
+    edit_offset_x_mm: AtomicI32,
+    edit_offset_y_mm: AtomicI32,
+    edit_offset_z_mm: AtomicI32,
+    edit_rot_pitch_deg: AtomicI32,
+    edit_rot_yaw_deg: AtomicI32,
+    edit_rot_roll_deg: AtomicI32,
     fps_x10: AtomicU32,
     fps_avg_x10: AtomicU32,
     fps_p95_x10: AtomicU32,
@@ -91,6 +117,13 @@ pub struct PerfTelemetry {
     pub vram_total_mb: u32,
     pub cpu_load_pct: u32,
     pub max_core_load_pct: u32,
+    pub left_controller_detected: bool,
+    pub left_controller_tracked: bool,
+    pub right_controller_detected: bool,
+    pub right_controller_tracked: bool,
+    pub edit_mode_active: bool,
+    pub edit_grab_ready: bool,
+    pub edit_grabbing: bool,
 }
 
 impl Default for PerfTelemetry {
@@ -120,6 +153,13 @@ impl Default for PerfTelemetry {
             vram_total_mb: 0,
             cpu_load_pct: 0,
             max_core_load_pct: 0,
+            left_controller_detected: false,
+            left_controller_tracked: false,
+            right_controller_detected: false,
+            right_controller_tracked: false,
+            edit_mode_active: false,
+            edit_grab_ready: false,
+            edit_grabbing: false,
         }
     }
 }
@@ -133,6 +173,14 @@ pub struct PerfMonitorStatus {
     pub manifest_path: String,
     pub settings: PerfMonitorSettings,
     pub telemetry: PerfTelemetry,
+}
+
+fn anchor_str_to_u32(anchor: &str) -> u32 {
+    match anchor {
+        "left-controller" => 1,
+        "right-controller" => 2,
+        _ => 0,
+    }
 }
 
 fn position_str_to_u32(pos: &str) -> u32 {
@@ -252,11 +300,29 @@ mod win {
                     (*ptr).magic = SHM_MAGIC;
                     (*ptr).version = SHM_VERSION;
                     (*ptr).enabled.store(0, Ordering::Relaxed);
+                    (*ptr).anchor.store(0, Ordering::Relaxed);
                     (*ptr).position.store(0, Ordering::Relaxed);
                     (*ptr).compact_mode.store(0, Ordering::Relaxed);
                     (*ptr).scale_pct.store(100, Ordering::Relaxed);
                     (*ptr).opacity_pct.store(85, Ordering::Relaxed);
+                    (*ptr).ctrl_offset_x_mm.store(0, Ordering::Relaxed);
+                    (*ptr).ctrl_offset_y_mm.store(70, Ordering::Relaxed);
+                    (*ptr).ctrl_offset_z_mm.store(40, Ordering::Relaxed);
+                    (*ptr).ctrl_rot_pitch_deg.store(-30, Ordering::Relaxed);
+                    (*ptr).ctrl_rot_yaw_deg.store(0, Ordering::Relaxed);
+                    (*ptr).ctrl_rot_roll_deg.store(0, Ordering::Relaxed);
+                    (*ptr).ctrl_face_head.store(0, Ordering::Relaxed);
+                    (*ptr).edit_mode.store(0, Ordering::Relaxed);
                     (*ptr).config_seq.store(1, Ordering::Relaxed);
+                    (*ptr).controller_flags.store(0, Ordering::Relaxed);
+                    (*ptr).edit_state_flags.store(0, Ordering::Relaxed);
+                    (*ptr).edit_pose_seq.store(0, Ordering::Relaxed);
+                    (*ptr).edit_offset_x_mm.store(0, Ordering::Relaxed);
+                    (*ptr).edit_offset_y_mm.store(70, Ordering::Relaxed);
+                    (*ptr).edit_offset_z_mm.store(40, Ordering::Relaxed);
+                    (*ptr).edit_rot_pitch_deg.store(-30, Ordering::Relaxed);
+                    (*ptr).edit_rot_yaw_deg.store(0, Ordering::Relaxed);
+                    (*ptr).edit_rot_roll_deg.store(0, Ordering::Relaxed);
                     (*ptr).gpu_temp_c.store(SENSOR_UNAVAILABLE, Ordering::Relaxed);
                     (*ptr)
                         .gpu_load_pct
@@ -287,6 +353,7 @@ mod win {
     }
 
     static SHM: OnceLock<Mutex<Option<ShmGuard>>> = OnceLock::new();
+    static LAST_SYNCED_EDIT_SEQ: AtomicU32 = AtomicU32::new(0);
 
     fn with_shm<R>(f: impl FnOnce(&PerfHudSharedMem) -> R) -> Option<R> {
         let mutex = SHM.get_or_init(|| Mutex::new(ShmGuard::open_or_create()));
@@ -297,10 +364,63 @@ mod win {
         guard.as_ref().map(|s| f(s.inner()))
     }
 
+    pub fn set_edit_mode_in_shm(enabled: bool) {
+        let _ = with_shm(|s| {
+            s.edit_mode
+                .store(if enabled { 1 } else { 0 }, Ordering::Release);
+        });
+    }
+
+    /// Reads any new 6DOF pose produced by in-headset VR Edit Mode and updates `cfg`
+    /// (plus mirrors into SHM config fields without bumping `config_seq`).
+    /// Returns `true` if `cfg` was updated and should be persisted to `settings.json`.
+    pub fn sync_edited_pose_from_shm(cfg: &mut PerfMonitorSettings) -> bool {
+        with_shm(|s| {
+            let seq = s.edit_pose_seq.load(Ordering::Acquire);
+            if seq == 0 {
+                return false;
+            }
+            let prev = LAST_SYNCED_EDIT_SEQ.load(Ordering::Relaxed);
+            if seq == prev {
+                return false;
+            }
+            let ox = s.edit_offset_x_mm.load(Ordering::Relaxed).clamp(-300, 300);
+            let oy = s.edit_offset_y_mm.load(Ordering::Relaxed).clamp(-300, 300);
+            let oz = s.edit_offset_z_mm.load(Ordering::Relaxed).clamp(-300, 300);
+            let pitch = s.edit_rot_pitch_deg.load(Ordering::Relaxed).clamp(-180, 180);
+            let yaw = s.edit_rot_yaw_deg.load(Ordering::Relaxed).clamp(-180, 180);
+            let roll = s.edit_rot_roll_deg.load(Ordering::Relaxed).clamp(-180, 180);
+
+            cfg.ctrl_offset_x_mm = ox;
+            cfg.ctrl_offset_y_mm = oy;
+            cfg.ctrl_offset_z_mm = oz;
+            cfg.ctrl_rot_pitch_deg = pitch;
+            cfg.ctrl_rot_yaw_deg = yaw;
+            cfg.ctrl_rot_roll_deg = roll;
+
+            // Mirror back into config fields WITHOUT bumping config_seq to avoid feedback jitter
+            s.ctrl_offset_x_mm.store(ox, Ordering::Relaxed);
+            s.ctrl_offset_y_mm.store(oy, Ordering::Relaxed);
+            s.ctrl_offset_z_mm.store(oz, Ordering::Relaxed);
+            s.ctrl_rot_pitch_deg.store(pitch, Ordering::Relaxed);
+            s.ctrl_rot_yaw_deg.store(yaw, Ordering::Relaxed);
+            s.ctrl_rot_roll_deg.store(roll, Ordering::Relaxed);
+
+            LAST_SYNCED_EDIT_SEQ.store(seq, Ordering::Relaxed);
+            true
+        })
+        .unwrap_or(false)
+    }
+
     pub fn push_config_to_shm(cfg: &PerfMonitorSettings) {
         let _ = with_shm(|s| {
             s.enabled
                 .store(if cfg.enabled { 1 } else { 0 }, Ordering::Relaxed);
+            let anchor_u32 = anchor_str_to_u32(&cfg.anchor);
+            s.anchor.store(anchor_u32, Ordering::Relaxed);
+            if !cfg.enabled || anchor_u32 == 0 {
+                s.edit_mode.store(0, Ordering::Relaxed);
+            }
             s.position
                 .store(position_str_to_u32(&cfg.position), Ordering::Relaxed);
             s.compact_mode
@@ -309,6 +429,20 @@ mod win {
                 .store(cfg.scale_pct.clamp(50, 200), Ordering::Relaxed);
             s.opacity_pct
                 .store(cfg.opacity_pct.clamp(20, 100), Ordering::Relaxed);
+            s.ctrl_offset_x_mm
+                .store(cfg.ctrl_offset_x_mm.clamp(-300, 300), Ordering::Relaxed);
+            s.ctrl_offset_y_mm
+                .store(cfg.ctrl_offset_y_mm.clamp(-300, 300), Ordering::Relaxed);
+            s.ctrl_offset_z_mm
+                .store(cfg.ctrl_offset_z_mm.clamp(-300, 300), Ordering::Relaxed);
+            s.ctrl_rot_pitch_deg
+                .store(cfg.ctrl_rot_pitch_deg.clamp(-180, 180), Ordering::Relaxed);
+            s.ctrl_rot_yaw_deg
+                .store(cfg.ctrl_rot_yaw_deg.clamp(-180, 180), Ordering::Relaxed);
+            s.ctrl_rot_roll_deg
+                .store(cfg.ctrl_rot_roll_deg.clamp(-180, 180), Ordering::Relaxed);
+            s.ctrl_face_head
+                .store(if cfg.ctrl_face_head { 1 } else { 0 }, Ordering::Relaxed);
             s.config_seq.fetch_add(1, Ordering::Release);
         });
     }
@@ -331,6 +465,10 @@ mod win {
                     Some(raw)
                 }
             };
+
+            let ctrl_flags = s.controller_flags.load(Ordering::Relaxed);
+            let edit_flags = s.edit_state_flags.load(Ordering::Relaxed);
+            let edit_mode_active = s.edit_mode.load(Ordering::Relaxed) != 0;
 
             PerfTelemetry {
                 active,
@@ -357,6 +495,13 @@ mod win {
                 vram_total_mb: s.vram_total_mb.load(Ordering::Relaxed),
                 cpu_load_pct: s.cpu_load_pct.load(Ordering::Relaxed),
                 max_core_load_pct: s.max_core_load_pct.load(Ordering::Relaxed),
+                left_controller_detected: (ctrl_flags & CTRL_FLAG_LEFT_DETECTED) != 0,
+                left_controller_tracked: (ctrl_flags & CTRL_FLAG_LEFT_TRACKED) != 0,
+                right_controller_detected: (ctrl_flags & CTRL_FLAG_RIGHT_DETECTED) != 0,
+                right_controller_tracked: (ctrl_flags & CTRL_FLAG_RIGHT_TRACKED) != 0,
+                edit_mode_active,
+                edit_grab_ready: (edit_flags & EDIT_FLAG_GRAB_READY) != 0,
+                edit_grabbing: (edit_flags & EDIT_FLAG_GRABBING) != 0,
             }
         })
         .unwrap_or_default()
@@ -460,6 +605,10 @@ mod win {
 #[cfg(not(windows))]
 mod win {
     use super::*;
+    pub fn set_edit_mode_in_shm(_enabled: bool) {}
+    pub fn sync_edited_pose_from_shm(_cfg: &mut PerfMonitorSettings) -> bool {
+        false
+    }
     pub fn push_config_to_shm(_cfg: &PerfMonitorSettings) {}
     pub fn read_telemetry_from_shm() -> PerfTelemetry {
         PerfTelemetry::default()
@@ -493,6 +642,19 @@ pub fn apply_perf_monitor_settings(cfg: &PerfMonitorSettings) -> Result<PerfMoni
 /// Syncs saved settings into shared memory and registry on launcher startup.
 pub fn init_on_startup(cfg: &PerfMonitorSettings) {
     let _ = apply_perf_monitor_settings(cfg);
+}
+
+pub fn sync_vr_edited_pose(cfg: &mut PerfMonitorSettings) -> bool {
+    win::sync_edited_pose_from_shm(cfg)
+}
+
+pub fn set_edit_mode(enabled: bool, cfg: &mut PerfMonitorSettings) -> Result<PerfMonitorStatus, String> {
+    win::sync_edited_pose_from_shm(cfg);
+    win::set_edit_mode_in_shm(enabled);
+    if !enabled {
+        win::push_config_to_shm(cfg);
+    }
+    get_perf_monitor_status(cfg)
 }
 
 pub fn get_perf_monitor_status(cfg: &PerfMonitorSettings) -> Result<PerfMonitorStatus, String> {

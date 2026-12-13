@@ -5,7 +5,7 @@
 //! - The OpenXR layer reads `config` each frame and writes live `telemetry` back.
 
 use crate::metrics::TelemetrySnapshot;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
@@ -15,8 +15,35 @@ use windows::Win32::System::Memory::{
 
 pub const SHM_NAME: &str = "Local\\VRLauncherPerfHud";
 pub const SHM_MAGIC: u32 = 0x5652_504D; // "VRPM"
-pub const SHM_VERSION: u32 = 2;
+pub const SHM_VERSION: u32 = 4;
 pub const SENSOR_UNAVAILABLE: u32 = u32::MAX;
+
+pub const CTRL_FLAG_LEFT_DETECTED: u32 = 1 << 0;
+pub const CTRL_FLAG_LEFT_TRACKED: u32 = 1 << 1;
+pub const CTRL_FLAG_RIGHT_DETECTED: u32 = 1 << 2;
+pub const CTRL_FLAG_RIGHT_TRACKED: u32 = 1 << 3;
+
+pub const EDIT_FLAG_GRAB_READY: u32 = 1 << 0;
+pub const EDIT_FLAG_GRABBING: u32 = 1 << 1;
+
+/// Where the HUD quad is anchored in OpenXR.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudAnchor {
+    Head = 0,
+    LeftController = 1,
+    RightController = 2,
+}
+
+impl HudAnchor {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::LeftController,
+            2 => Self::RightController,
+            _ => Self::Head,
+        }
+    }
+}
 
 /// HUD anchor position in headset VIEW space.
 #[repr(u32)]
@@ -71,16 +98,34 @@ pub struct PerfHudSharedMem {
 
     // --- Launcher -> Layer configuration ---
     pub enabled: AtomicU32,
+    pub anchor: AtomicU32,
     pub position: AtomicU32,
     pub compact_mode: AtomicU32,
     pub scale_pct: AtomicU32,
     pub opacity_pct: AtomicU32,
+    pub ctrl_offset_x_mm: AtomicI32,
+    pub ctrl_offset_y_mm: AtomicI32,
+    pub ctrl_offset_z_mm: AtomicI32,
+    pub ctrl_rot_pitch_deg: AtomicI32,
+    pub ctrl_rot_yaw_deg: AtomicI32,
+    pub ctrl_rot_roll_deg: AtomicI32,
+    pub ctrl_face_head: AtomicU32,
+    pub edit_mode: AtomicU32,
     pub config_seq: AtomicU32,
 
     // --- Layer -> Launcher live telemetry ---
     pub active: AtomicU32,
     pub pid: AtomicU32,
     pub graphics_api: AtomicU32,
+    pub controller_flags: AtomicU32,
+    pub edit_state_flags: AtomicU32,
+    pub edit_pose_seq: AtomicU32,
+    pub edit_offset_x_mm: AtomicI32,
+    pub edit_offset_y_mm: AtomicI32,
+    pub edit_offset_z_mm: AtomicI32,
+    pub edit_rot_pitch_deg: AtomicI32,
+    pub edit_rot_yaw_deg: AtomicI32,
+    pub edit_rot_roll_deg: AtomicI32,
     pub fps_x10: AtomicU32,
     pub fps_avg_x10: AtomicU32,
     pub fps_p95_x10: AtomicU32,
@@ -108,20 +153,40 @@ pub struct PerfHudSharedMem {
 #[derive(Debug, Clone, Copy)]
 pub struct HudConfigSnapshot {
     pub enabled: bool,
+    pub anchor: HudAnchor,
     pub position: HudPosition,
     pub compact_mode: bool,
     pub scale: f32,
     pub opacity: f32,
+    pub ctrl_offset_x_m: f32,
+    pub ctrl_offset_y_m: f32,
+    pub ctrl_offset_z_m: f32,
+    pub ctrl_rot_pitch_deg: f32,
+    pub ctrl_rot_yaw_deg: f32,
+    pub ctrl_rot_roll_deg: f32,
+    pub ctrl_face_head: bool,
+    pub edit_mode: bool,
+    pub config_seq: u32,
 }
 
 impl Default for HudConfigSnapshot {
     fn default() -> Self {
         Self {
             enabled: true,
+            anchor: HudAnchor::Head,
             position: HudPosition::TopLeft,
             compact_mode: false,
             scale: 1.0,
             opacity: 0.85,
+            ctrl_offset_x_m: 0.0,
+            ctrl_offset_y_m: 0.07,
+            ctrl_offset_z_m: 0.04,
+            ctrl_rot_pitch_deg: -30.0,
+            ctrl_rot_yaw_deg: 0.0,
+            ctrl_rot_roll_deg: 0.0,
+            ctrl_face_head: false,
+            edit_mode: false,
+            config_seq: 0,
         }
     }
 }
@@ -160,13 +225,31 @@ impl SharedMemHandle {
                 (*ptr).magic = SHM_MAGIC;
                 (*ptr).version = SHM_VERSION;
                 (*ptr).enabled.store(1, Ordering::Relaxed);
+                (*ptr).anchor.store(HudAnchor::Head as u32, Ordering::Relaxed);
                 (*ptr)
                     .position
                     .store(HudPosition::TopLeft as u32, Ordering::Relaxed);
                 (*ptr).compact_mode.store(0, Ordering::Relaxed);
                 (*ptr).scale_pct.store(100, Ordering::Relaxed);
                 (*ptr).opacity_pct.store(85, Ordering::Relaxed);
+                (*ptr).ctrl_offset_x_mm.store(0, Ordering::Relaxed);
+                (*ptr).ctrl_offset_y_mm.store(70, Ordering::Relaxed);
+                (*ptr).ctrl_offset_z_mm.store(40, Ordering::Relaxed);
+                (*ptr).ctrl_rot_pitch_deg.store(-30, Ordering::Relaxed);
+                (*ptr).ctrl_rot_yaw_deg.store(0, Ordering::Relaxed);
+                (*ptr).ctrl_rot_roll_deg.store(0, Ordering::Relaxed);
+                (*ptr).ctrl_face_head.store(0, Ordering::Relaxed);
+                (*ptr).edit_mode.store(0, Ordering::Relaxed);
                 (*ptr).config_seq.store(1, Ordering::Relaxed);
+                (*ptr).controller_flags.store(0, Ordering::Relaxed);
+                (*ptr).edit_state_flags.store(0, Ordering::Relaxed);
+                (*ptr).edit_pose_seq.store(0, Ordering::Relaxed);
+                (*ptr).edit_offset_x_mm.store(0, Ordering::Relaxed);
+                (*ptr).edit_offset_y_mm.store(70, Ordering::Relaxed);
+                (*ptr).edit_offset_z_mm.store(40, Ordering::Relaxed);
+                (*ptr).edit_rot_pitch_deg.store(-30, Ordering::Relaxed);
+                (*ptr).edit_rot_yaw_deg.store(0, Ordering::Relaxed);
+                (*ptr).edit_rot_roll_deg.store(0, Ordering::Relaxed);
                 (*ptr).gpu_temp_c.store(SENSOR_UNAVAILABLE, Ordering::Relaxed);
                 (*ptr)
                     .gpu_load_pct
@@ -186,13 +269,52 @@ impl SharedMemHandle {
         let s = self.inner();
         let scale_pct = s.scale_pct.load(Ordering::Relaxed).clamp(50, 200);
         let opacity_pct = s.opacity_pct.load(Ordering::Relaxed).clamp(20, 100);
+        let ox_mm = s.ctrl_offset_x_mm.load(Ordering::Relaxed).clamp(-300, 300);
+        let oy_mm = s.ctrl_offset_y_mm.load(Ordering::Relaxed).clamp(-300, 300);
+        let oz_mm = s.ctrl_offset_z_mm.load(Ordering::Relaxed).clamp(-300, 300);
+        let pitch_deg = s.ctrl_rot_pitch_deg.load(Ordering::Relaxed).clamp(-180, 180);
+        let yaw_deg = s.ctrl_rot_yaw_deg.load(Ordering::Relaxed).clamp(-180, 180);
+        let roll_deg = s.ctrl_rot_roll_deg.load(Ordering::Relaxed).clamp(-180, 180);
         HudConfigSnapshot {
             enabled: s.enabled.load(Ordering::Relaxed) != 0,
+            anchor: HudAnchor::from_u32(s.anchor.load(Ordering::Relaxed)),
             position: HudPosition::from_u32(s.position.load(Ordering::Relaxed)),
             compact_mode: s.compact_mode.load(Ordering::Relaxed) != 0,
             scale: scale_pct as f32 / 100.0,
             opacity: opacity_pct as f32 / 100.0,
+            ctrl_offset_x_m: ox_mm as f32 / 1000.0,
+            ctrl_offset_y_m: oy_mm as f32 / 1000.0,
+            ctrl_offset_z_m: oz_mm as f32 / 1000.0,
+            ctrl_rot_pitch_deg: pitch_deg as f32,
+            ctrl_rot_yaw_deg: yaw_deg as f32,
+            ctrl_rot_roll_deg: roll_deg as f32,
+            ctrl_face_head: s.ctrl_face_head.load(Ordering::Relaxed) != 0,
+            edit_mode: s.edit_mode.load(Ordering::Relaxed) != 0,
+            config_seq: s.config_seq.load(Ordering::Acquire),
         }
+    }
+
+    pub fn publish_edited_pose(
+        &self,
+        ox_mm: i32,
+        oy_mm: i32,
+        oz_mm: i32,
+        pitch_deg: i32,
+        yaw_deg: i32,
+        roll_deg: i32,
+    ) {
+        let s = self.inner();
+        s.edit_offset_x_mm.store(ox_mm.clamp(-300, 300), Ordering::Relaxed);
+        s.edit_offset_y_mm.store(oy_mm.clamp(-300, 300), Ordering::Relaxed);
+        s.edit_offset_z_mm.store(oz_mm.clamp(-300, 300), Ordering::Relaxed);
+        s.edit_rot_pitch_deg.store(pitch_deg.clamp(-180, 180), Ordering::Relaxed);
+        s.edit_rot_yaw_deg.store(yaw_deg.clamp(-180, 180), Ordering::Relaxed);
+        s.edit_rot_roll_deg.store(roll_deg.clamp(-180, 180), Ordering::Relaxed);
+        s.edit_pose_seq.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn write_edit_state_flags(&self, flags: u32) {
+        self.inner().edit_state_flags.store(flags, Ordering::Relaxed);
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -206,12 +328,14 @@ impl SharedMemHandle {
         active: bool,
         pid: u32,
         api: GraphicsApiKind,
+        controller_flags: u32,
         snap: &TelemetrySnapshot,
     ) {
         let s = self.inner();
         s.active.store(if active { 1 } else { 0 }, Ordering::Relaxed);
         s.pid.store(pid, Ordering::Relaxed);
         s.graphics_api.store(api as u32, Ordering::Relaxed);
+        s.controller_flags.store(controller_flags, Ordering::Relaxed);
         s.fps_x10
             .store((snap.fps.max(0.0) * 10.0).round() as u32, Ordering::Relaxed);
         s.fps_avg_x10.store(
@@ -287,6 +411,8 @@ impl SharedMemHandle {
     pub fn mark_inactive(&self) {
         let s = self.inner();
         s.active.store(0, Ordering::Relaxed);
+        s.controller_flags.store(0, Ordering::Relaxed);
+        s.edit_state_flags.store(0, Ordering::Relaxed);
         s.heartbeat.fetch_add(1, Ordering::Release);
     }
 }

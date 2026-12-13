@@ -26,6 +26,7 @@ import type {
   AppSettings,
   DownloadProgress,
   GameStatusBundle,
+  HudAnchor,
   HudPosition,
   InstalledModStatus,
   LaunchEvent,
@@ -386,10 +387,18 @@ export default function App() {
       const current: PerfMonitorSettings = perfStatus?.settings ??
         appSettings?.perfMonitor ?? {
           enabled: false,
+          anchor: "head",
           position: "top-left",
           compactMode: false,
           scalePct: 100,
           opacityPct: 85,
+          ctrlOffsetXMm: 0,
+          ctrlOffsetYMm: 70,
+          ctrlOffsetZMm: 40,
+          ctrlRotPitchDeg: -30,
+          ctrlRotYawDeg: 0,
+          ctrlRotRollDeg: 0,
+          ctrlFaceHead: false,
         };
       const next: PerfMonitorSettings = { ...current, ...patch };
       setBusyPerfToggle(true);
@@ -414,6 +423,30 @@ export default function App() {
     },
     [perfStatus, appSettings, addLog]
   );
+
+  const togglePerfEditMode = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const updated = await invoke<PerfMonitorStatus>("set_perf_monitor_edit_mode", {
+          enabled,
+        });
+        setPerfStatus(updated);
+      } catch (e) {
+        setErrorBanner(String(e));
+        addLog(`Failed to toggle VR placement edit mode: ${e}`);
+      }
+    },
+    [addLog]
+  );
+
+  // Fast 250ms sync while VR Placement Edit Mode is active so sliders & settings.json update live
+  useEffect(() => {
+    if (!perfStatus?.telemetry.editModeActive) return;
+    const id = setInterval(() => {
+      refreshPerfMonitor();
+    }, 250);
+    return () => clearInterval(id);
+  }, [perfStatus?.telemetry.editModeActive, refreshPerfMonitor]);
 
   // Initial load + event listeners + live polling
   useEffect(() => {
@@ -2052,23 +2085,50 @@ export default function App() {
 
               <div className="grid-2" style={{ gap: 20 }}>
                 <div className="setting-row">
-                  <span className="setting-label">HUD Position</span>
+                  <span className="setting-label">Attach To</span>
                   <select
                     className="select"
                     style={{ width: 170 }}
-                    value={perfStatus?.settings.position ?? "top-left"}
+                    value={perfStatus?.settings.anchor ?? "head"}
                     onChange={(e) =>
-                      updatePerfSettings({ position: e.target.value as HudPosition })
+                      updatePerfSettings({ anchor: e.target.value as HudAnchor })
                     }
                   >
-                    <option value="top-left">Top Left</option>
-                    <option value="top-center">Top Center</option>
-                    <option value="top-right">Top Right</option>
-                    <option value="bottom-left">Bottom Left</option>
-                    <option value="bottom-center">Bottom Center</option>
-                    <option value="bottom-right">Bottom Right</option>
+                    <option value="head">Headset (View)</option>
+                    <option value="left-controller">Left Controller</option>
+                    <option value="right-controller">Right Controller</option>
                   </select>
                 </div>
+
+                {(perfStatus?.settings.anchor ?? "head") === "head" ? (
+                  <div className="setting-row">
+                    <span className="setting-label">HUD Position</span>
+                    <select
+                      className="select"
+                      style={{ width: 170 }}
+                      value={perfStatus?.settings.position ?? "top-left"}
+                      onChange={(e) =>
+                        updatePerfSettings({ position: e.target.value as HudPosition })
+                      }
+                    >
+                      <option value="top-left">Top Left</option>
+                      <option value="top-center">Top Center</option>
+                      <option value="top-right">Top Right</option>
+                      <option value="bottom-left">Bottom Left</option>
+                      <option value="bottom-center">Bottom Center</option>
+                      <option value="bottom-right">Bottom Right</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div className="setting-row">
+                    <span className="setting-label">Always Face Headset</span>
+                    <PillToggle
+                      label="Always Face Headset"
+                      checked={perfStatus?.settings.ctrlFaceHead ?? false}
+                      onChange={(next) => updatePerfSettings({ ctrlFaceHead: next })}
+                    />
+                  </div>
+                )}
 
                 <div className="setting-row">
                   <span className="setting-label">Compact Bar Mode</span>
@@ -2113,6 +2173,330 @@ export default function App() {
                   />
                 </div>
               </div>
+
+              {(perfStatus?.settings.anchor === "left-controller" ||
+                perfStatus?.settings.anchor === "right-controller") && (() => {
+                const isLeft = perfStatus.settings.anchor === "left-controller";
+                const handSign = isLeft ? 1 : -1;
+                const handLabel = isLeft ? "Left Controller" : "Right Controller";
+                const otherHandLabel = isLeft ? "Right" : "Left";
+                const detected = isLeft
+                  ? perfStatus.telemetry.leftControllerDetected
+                  : perfStatus.telemetry.rightControllerDetected;
+                const tracked = isLeft
+                  ? perfStatus.telemetry.leftControllerTracked
+                  : perfStatus.telemetry.rightControllerTracked;
+                const editModeActive = perfStatus.telemetry.editModeActive;
+                const editGrabbing = perfStatus.telemetry.editGrabbing;
+                const faceHead = perfStatus.settings.ctrlFaceHead ?? false;
+                const oxMm = perfStatus.settings.ctrlOffsetXMm ?? 0;
+                const oyMm = perfStatus.settings.ctrlOffsetYMm ?? 70;
+                const ozMm = perfStatus.settings.ctrlOffsetZMm ?? 40;
+                const pitchDeg = perfStatus.settings.ctrlRotPitchDeg ?? -30;
+                const yawDeg = perfStatus.settings.ctrlRotYawDeg ?? 0;
+                const rollDeg = perfStatus.settings.ctrlRotRollDeg ?? 0;
+
+                const fmtCm = (mm: number) =>
+                  `${mm >= 0 ? "+" : ""}${(mm / 10).toFixed(1)} cm`;
+                const fmtDeg = (deg: number) =>
+                  `${deg >= 0 ? "+" : ""}${deg}°`;
+
+                return (
+                  <div className="subpanel" style={{ marginTop: 12, gap: 12 }}>
+                    <div
+                      className="row"
+                      style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}
+                    >
+                      <div>
+                        <span className="setting-label" style={{ fontSize: 13 }}>
+                          {handLabel} Relative Placement
+                        </span>
+                        <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                          Use VR Edit Mode to grab &amp; position directly in-headset, or fine-tune below.
+                        </div>
+                      </div>
+                      <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                        {perfStatus.telemetry.active && (
+                          <span
+                            className={`badge ${
+                              editGrabbing
+                                ? "badge-teal"
+                                : tracked
+                                ? "badge-green"
+                                : detected
+                                ? "badge-amber"
+                                : "badge-neutral"
+                            }`}
+                          >
+                            <span
+                              className={`status-dot ${
+                                editGrabbing
+                                  ? "green"
+                                  : tracked
+                                  ? "green"
+                                  : detected
+                                  ? "amber"
+                                  : ""
+                              }`}
+                            />
+                            {editGrabbing
+                              ? "Grabbing in VR..."
+                              : tracked
+                              ? `${handLabel} Tracked`
+                              : detected
+                              ? `${handLabel} Detected (Idle)`
+                              : "Waiting for Controller..."}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${
+                            editModeActive ? "btn-primary" : "btn-secondary"
+                          }`}
+                          onClick={() => togglePerfEditMode(!editModeActive)}
+                        >
+                          {editModeActive ? "Done Editing (Save)" : "Edit Placement in VR"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {editModeActive && (
+                      <div
+                        style={{
+                          padding: "10px 12px",
+                          borderRadius: 8,
+                          background: editGrabbing
+                            ? "rgba(56, 189, 248, 0.14)"
+                            : "rgba(245, 158, 11, 0.12)",
+                          border: `1px solid ${
+                            editGrabbing
+                              ? "rgba(56, 189, 248, 0.45)"
+                              : "rgba(245, 158, 11, 0.4)"
+                          }`,
+                          fontSize: 12,
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        <strong>
+                          {editGrabbing
+                            ? `Grabbing HUD with ${otherHandLabel} Controller — release to lock`
+                            : "VR Placement Edit Mode Active"}
+                        </strong>
+                        <div className="muted" style={{ marginTop: 3 }}>
+                          Put on your headset and hold the{" "}
+                          <strong>{otherHandLabel} Grip or Trigger</strong> to grab, move, and
+                          rotate the HUD anywhere relative to your{" "}
+                          <strong>{handLabel}</strong>. Release to lock — placement saves
+                          automatically. Click <strong>Done Editing</strong> when finished.
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() =>
+                          updatePerfSettings({
+                            ctrlOffsetXMm: 0,
+                            ctrlOffsetYMm: 70,
+                            ctrlOffsetZMm: 40,
+                            ctrlRotPitchDeg: -30,
+                            ctrlRotYawDeg: 0,
+                            ctrlRotRollDeg: 0,
+                            ctrlFaceHead: false,
+                          })
+                        }
+                      >
+                        Above Controller
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() =>
+                          updatePerfSettings({
+                            ctrlOffsetXMm: 55 * handSign,
+                            ctrlOffsetYMm: 15,
+                            ctrlOffsetZMm: 95,
+                            ctrlRotPitchDeg: -15,
+                            ctrlRotYawDeg: 75 * handSign,
+                            ctrlRotRollDeg: 0,
+                            ctrlFaceHead: false,
+                          })
+                        }
+                      >
+                        Inner Wrist (Watch)
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() =>
+                          updatePerfSettings({
+                            ctrlOffsetXMm: 0,
+                            ctrlOffsetYMm: 45,
+                            ctrlOffsetZMm: 95,
+                            ctrlRotPitchDeg: -80,
+                            ctrlRotYawDeg: 0,
+                            ctrlRotRollDeg: 0,
+                            ctrlFaceHead: false,
+                          })
+                        }
+                      >
+                        Top of Wrist
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() =>
+                          updatePerfSettings({
+                            ctrlOffsetXMm: 85 * handSign,
+                            ctrlOffsetYMm: 30,
+                            ctrlOffsetZMm: 20,
+                            ctrlRotPitchDeg: 0,
+                            ctrlRotYawDeg: 0,
+                            ctrlRotRollDeg: 0,
+                            ctrlFaceHead: true,
+                          })
+                        }
+                      >
+                        Side Floating (Face Head)
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        title="Reset controller placement to default"
+                        onClick={() =>
+                          updatePerfSettings({
+                            ctrlOffsetXMm: 0,
+                            ctrlOffsetYMm: 70,
+                            ctrlOffsetZMm: 40,
+                            ctrlRotPitchDeg: -30,
+                            ctrlRotYawDeg: 0,
+                            ctrlRotRollDeg: 0,
+                            ctrlFaceHead: false,
+                          })
+                        }
+                      >
+                        <RotateCcw size={13} />
+                        Reset
+                      </button>
+                    </div>
+
+                    <div className="grid-2" style={{ gap: 14 }}>
+                      <div className="setting-row">
+                        <span className="setting-label">
+                          X — Left / Right{" "}
+                          <span className="mono muted">({fmtCm(oxMm)})</span>
+                        </span>
+                        <input
+                          type="range"
+                          min={-250}
+                          max={250}
+                          step={5}
+                          value={oxMm}
+                          onChange={(e) =>
+                            updatePerfSettings({ ctrlOffsetXMm: Number(e.target.value) })
+                          }
+                          style={{ width: 150 }}
+                        />
+                      </div>
+
+                      <div className="setting-row" style={{ opacity: faceHead ? 0.45 : 1 }}>
+                        <span className="setting-label">
+                          Pitch — Tilt{" "}
+                          <span className="mono muted">({fmtDeg(pitchDeg)})</span>
+                        </span>
+                        <input
+                          type="range"
+                          min={-180}
+                          max={180}
+                          step={5}
+                          disabled={faceHead}
+                          value={pitchDeg}
+                          onChange={(e) =>
+                            updatePerfSettings({ ctrlRotPitchDeg: Number(e.target.value) })
+                          }
+                          style={{ width: 150 }}
+                        />
+                      </div>
+
+                      <div className="setting-row">
+                        <span className="setting-label">
+                          Y — Down / Up{" "}
+                          <span className="mono muted">({fmtCm(oyMm)})</span>
+                        </span>
+                        <input
+                          type="range"
+                          min={-250}
+                          max={250}
+                          step={5}
+                          value={oyMm}
+                          onChange={(e) =>
+                            updatePerfSettings({ ctrlOffsetYMm: Number(e.target.value) })
+                          }
+                          style={{ width: 150 }}
+                        />
+                      </div>
+
+                      <div className="setting-row" style={{ opacity: faceHead ? 0.45 : 1 }}>
+                        <span className="setting-label">
+                          Yaw — Turn{" "}
+                          <span className="mono muted">({fmtDeg(yawDeg)})</span>
+                        </span>
+                        <input
+                          type="range"
+                          min={-180}
+                          max={180}
+                          step={5}
+                          disabled={faceHead}
+                          value={yawDeg}
+                          onChange={(e) =>
+                            updatePerfSettings({ ctrlRotYawDeg: Number(e.target.value) })
+                          }
+                          style={{ width: 150 }}
+                        />
+                      </div>
+
+                      <div className="setting-row">
+                        <span className="setting-label">
+                          Z — Fwd / Wrist{" "}
+                          <span className="mono muted">({fmtCm(ozMm)})</span>
+                        </span>
+                        <input
+                          type="range"
+                          min={-250}
+                          max={250}
+                          step={5}
+                          value={ozMm}
+                          onChange={(e) =>
+                            updatePerfSettings({ ctrlOffsetZMm: Number(e.target.value) })
+                          }
+                          style={{ width: 150 }}
+                        />
+                      </div>
+
+                      <div className="setting-row" style={{ opacity: faceHead ? 0.45 : 1 }}>
+                        <span className="setting-label">
+                          Roll — Twist{" "}
+                          <span className="mono muted">({fmtDeg(rollDeg)})</span>
+                        </span>
+                        <input
+                          type="range"
+                          min={-180}
+                          max={180}
+                          step={5}
+                          disabled={faceHead}
+                          value={rollDeg}
+                          onChange={(e) =>
+                            updatePerfSettings({ ctrlRotRollDeg: Number(e.target.value) })
+                          }
+                          style={{ width: 150 }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {perfStatus?.telemetry.active && (
                 <div className="subpanel" style={{ marginTop: 8, gap: 8 }}>

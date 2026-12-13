@@ -1094,6 +1094,55 @@ impl HudCanvas {
             }
         }
     }
+
+    /// Draws an unmistakable in-headset visual border and status pill when VR Placement Edit Mode is active.
+    pub fn draw_edit_mode_overlay(&mut self, compact: bool, grabbing: bool, edit_hand_name: &str) {
+        let accent = if grabbing { COL_CYAN } else { COL_AMBER };
+        let h = if compact { 72.0 } else { HUD_HEIGHT as f32 };
+        let w = HUD_WIDTH as f32;
+
+        // Crisp 3.5px glowing frame around the HUD
+        self.draw_rounded_card(
+            2.0,
+            2.0,
+            w - 4.0,
+            h - 4.0,
+            14.0,
+            Rgba(0, 0, 0, 0),
+            Some((3.5, accent)),
+        );
+
+        let label = if grabbing {
+            format!("GRABBING ({edit_hand_name}) — MOVE & ROTATE, RELEASE TO PLACE")
+        } else {
+            format!("EDIT MODE — HOLD {edit_hand_name} GRIP OR TRIGGER TO MOVE & ROTATE")
+        };
+
+        let pill_h = 30.0;
+        let pill_w = (self.fonts.measure_width(FontSlot::UiBold, &label, 14.5, 0.5) + 32.0)
+            .min(w - 24.0);
+        let pill_x = (w - pill_w) * 0.5;
+        let pill_y = if compact { 6.0 } else { 10.0 };
+
+        self.draw_rounded_card(
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            8.0,
+            Rgba(12, 16, 24, 235),
+            Some((2.0, accent)),
+        );
+        self.draw_text(
+            FontSlot::UiBold,
+            pill_x + 16.0,
+            pill_y + 20.5,
+            &label,
+            14.5,
+            0.5,
+            accent,
+        );
+    }
 }
 
 #[cfg(test)]

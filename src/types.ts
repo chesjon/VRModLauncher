@@ -29,6 +29,8 @@ export interface UserGameSettings {
   focusGameOnInject: boolean | null;
 }
 
+export type HudAnchor = "head" | "left-controller" | "right-controller";
+
 export type HudPosition =
   | "top-left"
   | "top-center"
@@ -39,10 +41,18 @@ export type HudPosition =
 
 export interface PerfMonitorSettings {
   enabled: boolean;
+  anchor: HudAnchor;
   position: HudPosition;
   compactMode: boolean;
   scalePct: number;
   opacityPct: number;
+  ctrlOffsetXMm: number;
+  ctrlOffsetYMm: number;
+  ctrlOffsetZMm: number;
+  ctrlRotPitchDeg: number;
+  ctrlRotYawDeg: number;
+  ctrlRotRollDeg: number;
+  ctrlFaceHead: boolean;
 }
 
 export interface PerfTelemetry {
@@ -70,6 +80,13 @@ export interface PerfTelemetry {
   vramTotalMb: number;
   cpuLoadPct: number;
   maxCoreLoadPct: number;
+  leftControllerDetected: boolean;
+  leftControllerTracked: boolean;
+  rightControllerDetected: boolean;
+  rightControllerTracked: boolean;
+  editModeActive: boolean;
+  editGrabReady: boolean;
+  editGrabbing: boolean;
 }
 
 export interface PerfMonitorStatus {

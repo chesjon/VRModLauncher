@@ -268,8 +268,19 @@ async fn install_launcher_release(
 
 #[tauri::command]
 fn get_perf_monitor_status() -> Result<PerfMonitorStatus, String> {
-    let settings = load_settings();
+    let mut settings = load_settings();
+    if perf_monitor::sync_vr_edited_pose(&mut settings.perf_monitor) {
+        let _ = save_settings(&settings);
+    }
     perf_monitor::get_perf_monitor_status(&settings.perf_monitor)
+}
+
+#[tauri::command]
+fn set_perf_monitor_edit_mode(enabled: bool) -> Result<PerfMonitorStatus, String> {
+    let mut settings = load_settings();
+    let status = perf_monitor::set_edit_mode(enabled, &mut settings.perf_monitor)?;
+    save_settings(&settings)?;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -316,6 +327,7 @@ pub fn run() {
             install_launcher_release,
             get_perf_monitor_status,
             update_perf_monitor_settings,
+            set_perf_monitor_edit_mode,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VR Launcher");
