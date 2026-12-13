@@ -1,6 +1,7 @@
 mod catalog;
 mod injector;
 mod launcher;
+mod perf_monitor;
 mod releases;
 mod shared_mem;
 mod steam;
@@ -8,8 +9,9 @@ mod updater;
 
 use catalog::{
     load_catalog, load_settings, save_settings, unreal_vr_mod_dir, AppSettings, GameDefinition,
-    UserGameSettings,
+    PerfMonitorSettings, UserGameSettings,
 };
+use perf_monitor::PerfMonitorStatus;
 use releases::{
     download_and_install_mod, download_and_install_uevr, fetch_mod_releases, fetch_uevr_releases,
     get_installed_mod_status, install_mod_from_zip_path, list_installed_uevr_versions,
@@ -264,9 +266,27 @@ async fn install_launcher_release(
     .await
 }
 
+#[tauri::command]
+fn get_perf_monitor_status() -> Result<PerfMonitorStatus, String> {
+    let settings = load_settings();
+    perf_monitor::get_perf_monitor_status(&settings.perf_monitor)
+}
+
+#[tauri::command]
+fn update_perf_monitor_settings(
+    perf_settings: PerfMonitorSettings,
+) -> Result<PerfMonitorStatus, String> {
+    let mut settings = load_settings();
+    settings.perf_monitor = perf_settings.clone();
+    save_settings(&settings)?;
+    perf_monitor::apply_perf_monitor_settings(&perf_settings)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     updater::cleanup_after_update();
+    let initial_settings = load_settings();
+    perf_monitor::init_on_startup(&initial_settings.perf_monitor);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -294,6 +314,8 @@ pub fn run() {
             get_launcher_info,
             get_launcher_releases,
             install_launcher_release,
+            get_perf_monitor_status,
+            update_perf_monitor_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VR Launcher");

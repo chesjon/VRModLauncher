@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import {
+  Activity,
   AlertTriangle,
   ArrowUpCircle,
   CheckCircle2,
@@ -25,11 +26,14 @@ import type {
   AppSettings,
   DownloadProgress,
   GameStatusBundle,
+  HudPosition,
   InstalledModStatus,
   LaunchEvent,
   LauncherInfo,
   LauncherReleaseInfo,
   ModReleaseInfo,
+  PerfMonitorSettings,
+  PerfMonitorStatus,
   UevrConnectionState,
   UevrReleaseInfo,
   UevrSource,
@@ -205,6 +209,10 @@ export default function App() {
     commandThreadId: 0,
   });
 
+  // OpenXR Performance Monitor HUD state
+  const [perfStatus, setPerfStatus] = useState<PerfMonitorStatus | null>(null);
+  const [busyPerfToggle, setBusyPerfToggle] = useState(false);
+
   // Launcher self-update & rollback state
   const [launcherInfo, setLauncherInfo] = useState<LauncherInfo | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
@@ -364,10 +372,54 @@ export default function App() {
     checkForLauncherUpdate(true);
   }, [checkForLauncherUpdate]);
 
+  const refreshPerfMonitor = useCallback(async () => {
+    try {
+      const st = await invoke<PerfMonitorStatus>("get_perf_monitor_status");
+      setPerfStatus(st);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const updatePerfSettings = useCallback(
+    async (patch: Partial<PerfMonitorSettings>) => {
+      const current: PerfMonitorSettings = perfStatus?.settings ??
+        appSettings?.perfMonitor ?? {
+          enabled: false,
+          position: "top-left",
+          compactMode: false,
+          scalePct: 100,
+          opacityPct: 85,
+        };
+      const next: PerfMonitorSettings = { ...current, ...patch };
+      setBusyPerfToggle(true);
+      try {
+        const updated = await invoke<PerfMonitorStatus>("update_perf_monitor_settings", {
+          perfSettings: next,
+        });
+        setPerfStatus(updated);
+        if (patch.enabled !== undefined) {
+          addLog(
+            patch.enabled
+              ? "OpenXR Performance HUD enabled (registered in HKCU OpenXR implicit layers)."
+              : "OpenXR Performance HUD disabled."
+          );
+        }
+      } catch (e) {
+        setErrorBanner(String(e));
+        addLog(`Failed to update OpenXR Performance HUD: ${e}`);
+      } finally {
+        setBusyPerfToggle(false);
+      }
+    },
+    [perfStatus, appSettings, addLog]
+  );
+
   // Initial load + event listeners + live polling
   useEffect(() => {
     refreshState();
     loadUevrList();
+    refreshPerfMonitor();
 
     const unlistenDownload = listen<DownloadProgress>("download-progress", (e) => {
       setDownloadProg(e.payload.stage === "done" ? null : e.payload);
@@ -381,6 +433,7 @@ export default function App() {
       try {
         const conn = await invoke<UevrConnectionState>("get_uevr_connection");
         setUevrConn(conn);
+        await refreshPerfMonitor();
         await refreshState();
       } catch {
         // ignore polling error
@@ -392,7 +445,7 @@ export default function App() {
       unlistenDownload.then((fn) => fn());
       unlistenLaunch.then((fn) => fn());
     };
-  }, [refreshState, loadUevrList, addLog]);
+  }, [refreshState, loadUevrList, refreshPerfMonitor, addLog]);
 
   // Auto-check GitHub mod releases for all enabled games on startup so update badges appear on the Library view
   useEffect(() => {
@@ -1001,6 +1054,31 @@ export default function App() {
               <ArrowUpCircle size={13} /> Update v{pendingUpdateVersion}
             </button>
           )}
+          {(() => {
+            const hudOn = perfStatus?.settings.enabled ?? false;
+            const live = perfStatus?.telemetry.active ?? false;
+            return (
+              <button
+                type="button"
+                className={`status-pill ${hudOn ? "ready" : ""}`}
+                style={{ cursor: "pointer", background: "transparent" }}
+                disabled={busyPerfToggle}
+                onClick={() => updatePerfSettings({ enabled: !hudOn })}
+                title={
+                  hudOn
+                    ? "OpenXR Performance HUD is ON — click to toggle off (or press Ctrl+F11 in-game)"
+                    : "OpenXR Performance HUD is OFF — click to enable in-headset FPS/frametime HUD"
+                }
+              >
+                <Activity size={13} />
+                {live && hudOn
+                  ? `${perfStatus!.telemetry.fps.toFixed(0)} FPS • ${perfStatus!.telemetry.frameMs.toFixed(1)}ms`
+                  : hudOn
+                  ? "Perf HUD: ON"
+                  : "Perf HUD: OFF"}
+              </button>
+            );
+          })()}
           <div
             className={`status-pill ${
               uevrConn.connected ? "connected" : anyUevrReady ? "ready" : ""
@@ -1933,6 +2011,166 @@ export default function App() {
         {activeTab === "settings" && (
           <div className="page-container">
             <h1 className="page-title">Launcher Settings</h1>
+
+            <section className="card">
+              <div className="card-header">
+                <h2 className="card-title">
+                  <Activity size={16} style={{ verticalAlign: "-2px", marginRight: 6 }} />
+                  OpenXR Performance Monitor HUD
+                </h2>
+                <div className="row" style={{ gap: 8 }}>
+                  {perfStatus?.telemetry.active ? (
+                    <span className="badge badge-green">
+                      <span className="status-dot green" />
+                      Live • {perfStatus.telemetry.fps.toFixed(1)} FPS ({perfStatus.telemetry.graphicsApi})
+                    </span>
+                  ) : perfStatus?.layerEnabledInRegistry ? (
+                    <span className="badge badge-teal">OpenXR Layer Active</span>
+                  ) : (
+                    <span className="badge badge-neutral">Disabled</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <span className="setting-label">Enable In-Headset Performance HUD</span>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                    Native Rust OpenXR API layer (DX11 &amp; DX12). Works in any OpenXR runtime
+                    (SteamVR, Meta, Virtual Desktop VDXR, WMR). Press{" "}
+                    <span className="mono">Ctrl+F11</span> in-game to toggle visibility live.
+                  </div>
+                </div>
+                <PillToggle
+                  label="Enable OpenXR Performance HUD"
+                  checked={perfStatus?.settings.enabled ?? false}
+                  onChange={(next) => updatePerfSettings({ enabled: next })}
+                />
+              </div>
+
+              <div className="divider" />
+
+              <div className="grid-2" style={{ gap: 20 }}>
+                <div className="setting-row">
+                  <span className="setting-label">HUD Position</span>
+                  <select
+                    className="select"
+                    style={{ width: 170 }}
+                    value={perfStatus?.settings.position ?? "top-left"}
+                    onChange={(e) =>
+                      updatePerfSettings({ position: e.target.value as HudPosition })
+                    }
+                  >
+                    <option value="top-left">Top Left</option>
+                    <option value="top-center">Top Center</option>
+                    <option value="top-right">Top Right</option>
+                    <option value="bottom-left">Bottom Left</option>
+                    <option value="bottom-center">Bottom Center</option>
+                    <option value="bottom-right">Bottom Right</option>
+                  </select>
+                </div>
+
+                <div className="setting-row">
+                  <span className="setting-label">Compact Bar Mode</span>
+                  <PillToggle
+                    label="Compact Bar Mode"
+                    checked={perfStatus?.settings.compactMode ?? false}
+                    onChange={(next) => updatePerfSettings({ compactMode: next })}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <span className="setting-label">
+                    HUD Scale ({perfStatus?.settings.scalePct ?? 100}%)
+                  </span>
+                  <input
+                    type="range"
+                    min={50}
+                    max={200}
+                    step={5}
+                    value={perfStatus?.settings.scalePct ?? 100}
+                    onChange={(e) =>
+                      updatePerfSettings({ scalePct: Number(e.target.value) })
+                    }
+                    style={{ width: 160 }}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <span className="setting-label">
+                    Backdrop Opacity ({perfStatus?.settings.opacityPct ?? 85}%)
+                  </span>
+                  <input
+                    type="range"
+                    min={20}
+                    max={100}
+                    step={5}
+                    value={perfStatus?.settings.opacityPct ?? 85}
+                    onChange={(e) =>
+                      updatePerfSettings({ opacityPct: Number(e.target.value) })
+                    }
+                    style={{ width: 160 }}
+                  />
+                </div>
+              </div>
+
+              {perfStatus?.telemetry.active && (
+                <div className="subpanel" style={{ marginTop: 8, gap: 8 }}>
+                  <div
+                    className="row"
+                    style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}
+                  >
+                    <span className="mono">
+                      <strong>{perfStatus.telemetry.fps.toFixed(0)} FPS</strong> (Avg{" "}
+                      {perfStatus.telemetry.fpsAvg.toFixed(0)} • P95{" "}
+                      {perfStatus.telemetry.fpsP95.toFixed(0)} • P99{" "}
+                      {perfStatus.telemetry.fpsP99.toFixed(0)})
+                    </span>
+                    <span className="mono muted">
+                      GPU {perfStatus.telemetry.gpuMs.toFixed(1)} ms
+                    </span>
+                    <span className="mono muted">
+                      CPU {perfStatus.telemetry.cpuRenderMs.toFixed(1)} /{" "}
+                      {perfStatus.telemetry.cpuMs.toFixed(1)} ms
+                    </span>
+                    <span className="mono muted">
+                      Headroom {perfStatus.telemetry.headroomPct}%
+                    </span>
+                  </div>
+                  <div
+                    className="row"
+                    style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}
+                  >
+                    <span className="mono muted">
+                      GPU Temp{" "}
+                      {perfStatus.telemetry.gpuTempC !== null
+                        ? `${perfStatus.telemetry.gpuTempC}°C`
+                        : "--"}
+                    </span>
+                    <span className="mono muted">
+                      GPU Load{" "}
+                      {perfStatus.telemetry.gpuLoadPct !== null
+                        ? `${perfStatus.telemetry.gpuLoadPct}%`
+                        : "--"}
+                    </span>
+                    <span className="mono muted">
+                      VRAM{" "}
+                      {perfStatus.telemetry.vramPct !== null
+                        ? `${perfStatus.telemetry.vramPct}% (${(
+                            perfStatus.telemetry.vramUsedMb / 1024
+                          ).toFixed(1)}/${(perfStatus.telemetry.vramTotalMb / 1024).toFixed(
+                            1
+                          )} GB)`
+                        : "--"}
+                    </span>
+                    <span className="mono muted">
+                      CPU {perfStatus.telemetry.cpuLoadPct}% (Peak Core{" "}
+                      {perfStatus.telemetry.maxCoreLoadPct}%)
+                    </span>
+                  </div>
+                </div>
+              )}
+            </section>
 
             <section className="card">
               <div className="card-header">

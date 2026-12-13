@@ -48,11 +48,53 @@ pub struct UserGameSettings {
     pub focus_game_on_inject: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerfMonitorSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// "top-left" | "top-center" | "top-right" | "bottom-left" | "bottom-center" | "bottom-right"
+    #[serde(default = "default_hud_position")]
+    pub position: String,
+    #[serde(default)]
+    pub compact_mode: bool,
+    #[serde(default = "default_hud_scale")]
+    pub scale_pct: u32,
+    #[serde(default = "default_hud_opacity")]
+    pub opacity_pct: u32,
+}
+
+fn default_hud_position() -> String {
+    "top-left".to_string()
+}
+
+fn default_hud_scale() -> u32 {
+    100
+}
+
+fn default_hud_opacity() -> u32 {
+    85
+}
+
+impl Default for PerfMonitorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            position: default_hud_position(),
+            compact_mode: false,
+            scale_pct: default_hud_scale(),
+            opacity_pct: default_hud_opacity(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub games: HashMap<String, UserGameSettings>,
     pub custom_uevr_dir: Option<String>,
+    #[serde(default)]
+    pub perf_monitor: PerfMonitorSettings,
 }
 
 pub fn app_data_dir() -> Result<PathBuf, String> {

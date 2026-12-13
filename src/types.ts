@@ -29,9 +29,62 @@ export interface UserGameSettings {
   focusGameOnInject: boolean | null;
 }
 
+export type HudPosition =
+  | "top-left"
+  | "top-center"
+  | "top-right"
+  | "bottom-left"
+  | "bottom-center"
+  | "bottom-right";
+
+export interface PerfMonitorSettings {
+  enabled: boolean;
+  position: HudPosition;
+  compactMode: boolean;
+  scalePct: number;
+  opacityPct: number;
+}
+
+export interface PerfTelemetry {
+  active: boolean;
+  pid: number;
+  graphicsApi: string;
+  fps: number;
+  fpsAvg: number;
+  fpsP95: number;
+  fpsP99: number;
+  fpsP999: number;
+  frameMs: number;
+  gpuMs: number;
+  cpuMs: number;
+  cpuRenderMs: number;
+  waitMs: number;
+  displayHz: number;
+  headroomPct: number;
+  droppedFrames: number;
+  totalFrames: number;
+  gpuTempC: number | null;
+  gpuLoadPct: number | null;
+  vramPct: number | null;
+  vramUsedMb: number;
+  vramTotalMb: number;
+  cpuLoadPct: number;
+  maxCoreLoadPct: number;
+}
+
+export interface PerfMonitorStatus {
+  installed: boolean;
+  registered: boolean;
+  layerEnabledInRegistry: boolean;
+  manifestPath: string;
+  settings: PerfMonitorSettings;
+  telemetry: PerfTelemetry;
+}
+
 export interface AppSettings {
   games: Record<string, UserGameSettings>;
   customUevrDir: string | null;
+  perfMonitor?: PerfMonitorSettings;
 }
 
 export interface InstalledModStatus {

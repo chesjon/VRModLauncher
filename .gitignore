@@ -17,6 +17,7 @@ release-artifacts/
 # Rust / Tauri
 src-tauri/target/
 src-tauri/gen/
+xr-perf-layer/target/
 
 # Editor / OS
 .vscode/*
