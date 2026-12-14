@@ -43,6 +43,8 @@ export interface PerfMonitorSettings {
   enabled: boolean;
   anchor: HudAnchor;
   position: HudPosition;
+  headOffsetXMm: number;
+  headOffsetYMm: number;
   compactMode: boolean;
   scalePct: number;
   opacityPct: number;

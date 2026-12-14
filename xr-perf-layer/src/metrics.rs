@@ -4,8 +4,8 @@
 use crate::hw_sensors::HardwareTelemetry;
 use std::collections::VecDeque;
 use std::time::Instant;
-use windows::Win32::Foundation::FILETIME;
-use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId};
+use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 pub const GRAPH_SAMPLES: usize = 96;
 const PERCENTILE_WINDOW: usize = 360;
@@ -63,24 +63,28 @@ impl Default for TelemetrySnapshot {
     }
 }
 
-fn current_thread_cpu_time_100ns() -> Option<u64> {
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
+fn current_thread_cycles() -> Option<u64> {
+    let mut cycles: u64 = 0;
     unsafe {
-        GetThreadTimes(
-            GetCurrentThread(),
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
-        .ok()?;
+        QueryThreadCycleTime(GetCurrentThread(), &mut cycles).ok()?;
     }
-    let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
-    let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
-    Some(k.saturating_add(u))
+    Some(cycles)
+}
+
+#[inline]
+fn read_tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_rdtsc()
+    }
+    #[cfg(target_arch = "x86")]
+    unsafe {
+        core::arch::x86::_rdtsc()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        0
+    }
 }
 
 pub struct FrameMetrics {
@@ -88,7 +92,12 @@ pub struct FrameMetrics {
     accum_wait_ms: f32,
     begin_start: Option<Instant>,
     last_end_time: Option<Instant>,
-    last_thread_cpu_100ns: Option<u64>,
+    last_thread_id: Option<u32>,
+    last_thread_cycles: Option<u64>,
+    tsc_cal_start_instant: Instant,
+    tsc_cal_start_ticks: u64,
+    tsc_cycles_per_ms: Option<f64>,
+    tsc_cal_locked: bool,
     predicted_period_ns: i64,
 
     // Rolling 1-second timestamps for live FPS
@@ -120,7 +129,12 @@ impl FrameMetrics {
             accum_wait_ms: 0.0,
             begin_start: None,
             last_end_time: None,
-            last_thread_cpu_100ns: current_thread_cpu_time_100ns(),
+            last_thread_id: Some(unsafe { GetCurrentThreadId() }),
+            last_thread_cycles: current_thread_cycles(),
+            tsc_cal_start_instant: Instant::now(),
+            tsc_cal_start_ticks: read_tsc(),
+            tsc_cycles_per_ms: None,
+            tsc_cal_locked: false,
             predicted_period_ns: 11_111_111, // ~90 Hz default until xrWaitFrame updates
             frame_timestamps: VecDeque::with_capacity(256),
             frame_window_ms: VecDeque::with_capacity(PERCENTILE_WINDOW + 1),
@@ -181,13 +195,45 @@ impl FrameMetrics {
         };
 
         // 4. Actual CPU cycles consumed by the render thread (excludes sleeps & vsync waits)
-        let thread_cpu_ms = if let Some(cur_ticks) = current_thread_cpu_time_100ns() {
-            let delta = self
-                .last_thread_cpu_100ns
-                .map(|prev| cur_ticks.saturating_sub(prev))
-                .unwrap_or(0);
-            self.last_thread_cpu_100ns = Some(cur_ticks);
-            (delta as f32 / 10_000.0).clamp(0.0, frame_ms)
+        // Uses QueryThreadCycleTime (RDTSC-backed, sub-microsecond resolution) instead of
+        // GetThreadTimes (which quantizes to ~15.6 ms Windows clock ticks).
+        if !self.tsc_cal_locked {
+            let cal_elapsed_ms = now
+                .saturating_duration_since(self.tsc_cal_start_instant)
+                .as_secs_f64()
+                * 1000.0;
+            if cal_elapsed_ms >= 50.0 {
+                let tsc_delta = read_tsc().saturating_sub(self.tsc_cal_start_ticks);
+                if tsc_delta > 0 {
+                    let cpm = tsc_delta as f64 / cal_elapsed_ms;
+                    // Sanity-check: 0.1 GHz .. 20 GHz (100_000 .. 20_000_000 cycles/ms)
+                    if (100_000.0..=20_000_000.0).contains(&cpm) {
+                        self.tsc_cycles_per_ms = Some(cpm);
+                        if cal_elapsed_ms >= 500.0 {
+                            self.tsc_cal_locked = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let cur_tid = unsafe { GetCurrentThreadId() };
+        let thread_cpu_ms = if let Some(cur_cycles) = current_thread_cycles() {
+            let prev_cycles = if self.last_thread_id == Some(cur_tid) {
+                self.last_thread_cycles
+            } else {
+                None
+            };
+            self.last_thread_id = Some(cur_tid);
+            self.last_thread_cycles = Some(cur_cycles);
+
+            match (prev_cycles, self.tsc_cycles_per_ms) {
+                (Some(prev), Some(cycles_per_ms)) if cycles_per_ms > 0.0 => {
+                    let delta = cur_cycles.saturating_sub(prev);
+                    ((delta as f64 / cycles_per_ms) as f32).clamp(0.0, frame_ms)
+                }
+                _ => submit_ms,
+            }
         } else {
             submit_ms
         };
@@ -339,5 +385,57 @@ impl FrameMetrics {
             history_len: self.history_len,
             hw,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn thread_cycle_time_has_no_clock_tick_spikes() {
+        let mut metrics = FrameMetrics::new();
+        // Wait past the 50ms minimum TSC calibration window.
+        std::thread::sleep(Duration::from_millis(60));
+
+        let hw = HardwareTelemetry::default();
+        // Simulate 45 frames at ~90 Hz: ~8.5 ms vsync wait + ~2.5 ms real CPU work.
+        for _ in 0..45 {
+            metrics.on_wait_frame_start();
+            std::thread::sleep(Duration::from_millis(8));
+            metrics.on_wait_frame_end(11_111_111);
+
+            metrics.on_begin_frame();
+            let busy_start = Instant::now();
+            let mut acc: u64 = 0;
+            while busy_start.elapsed() < Duration::from_micros(2500) {
+                acc = acc.wrapping_add(1);
+                std::hint::black_box(acc);
+            }
+            metrics.on_end_frame(hw.clone());
+        }
+
+        let snap = metrics.snapshot(hw);
+        assert!(
+            metrics.tsc_cycles_per_ms.is_some(),
+            "TSC frequency should be calibrated"
+        );
+        // Inspect the last 30 calibrated frames (skip initial warmup).
+        let samples = &snap.cpu_history_ms[snap.history_len.saturating_sub(30)..snap.history_len];
+        let max_ms = samples.iter().copied().fold(0.0f32, f32::max);
+        let min_ms = samples.iter().copied().fold(f32::MAX, f32::min);
+        let avg_ms = samples.iter().sum::<f32>() / samples.len() as f32;
+
+        // With GetThreadTimes, ~16% of frames spiked to frame_ms (~11 ms).
+        // With QueryThreadCycleTime, every frame should stay near ~2.5 ms.
+        assert!(
+            avg_ms >= 1.5 && avg_ms <= 5.0,
+            "unexpected avg cpu_app_ms={avg_ms:.2} (min={min_ms:.2}, max={max_ms:.2})"
+        );
+        assert!(
+            max_ms < 8.0,
+            "detected quantization spike: max cpu_app_ms={max_ms:.2} (avg={avg_ms:.2})"
+        );
     }
 }

@@ -15,7 +15,7 @@ use windows::Win32::System::Memory::{
 
 pub const SHM_NAME: &str = "Local\\VRLauncherPerfHud";
 pub const SHM_MAGIC: u32 = 0x5652_504D; // "VRPM"
-pub const SHM_VERSION: u32 = 4;
+pub const SHM_VERSION: u32 = 5;
 pub const SENSOR_UNAVAILABLE: u32 = u32::MAX;
 
 pub const CTRL_FLAG_LEFT_DETECTED: u32 = 1 << 0;
@@ -71,6 +71,7 @@ impl HudPosition {
     }
 
     /// Returns (x_meters, y_meters) offset at z = -1.0m in OpenXR VIEW space.
+    #[allow(dead_code)]
     pub fn view_offset(self) -> (f32, f32) {
         match self {
             Self::TopLeft => (-0.28, 0.22),
@@ -100,6 +101,8 @@ pub struct PerfHudSharedMem {
     pub enabled: AtomicU32,
     pub anchor: AtomicU32,
     pub position: AtomicU32,
+    pub head_offset_x_mm: AtomicI32,
+    pub head_offset_y_mm: AtomicI32,
     pub compact_mode: AtomicU32,
     pub scale_pct: AtomicU32,
     pub opacity_pct: AtomicU32,
@@ -155,6 +158,8 @@ pub struct HudConfigSnapshot {
     pub enabled: bool,
     pub anchor: HudAnchor,
     pub position: HudPosition,
+    pub head_offset_x_m: f32,
+    pub head_offset_y_m: f32,
     pub compact_mode: bool,
     pub scale: f32,
     pub opacity: f32,
@@ -175,6 +180,8 @@ impl Default for HudConfigSnapshot {
             enabled: true,
             anchor: HudAnchor::Head,
             position: HudPosition::TopLeft,
+            head_offset_x_m: -0.28,
+            head_offset_y_m: 0.22,
             compact_mode: false,
             scale: 1.0,
             opacity: 0.85,
@@ -229,6 +236,8 @@ impl SharedMemHandle {
                 (*ptr)
                     .position
                     .store(HudPosition::TopLeft as u32, Ordering::Relaxed);
+                (*ptr).head_offset_x_mm.store(-280, Ordering::Relaxed);
+                (*ptr).head_offset_y_mm.store(220, Ordering::Relaxed);
                 (*ptr).compact_mode.store(0, Ordering::Relaxed);
                 (*ptr).scale_pct.store(100, Ordering::Relaxed);
                 (*ptr).opacity_pct.store(85, Ordering::Relaxed);
@@ -269,6 +278,8 @@ impl SharedMemHandle {
         let s = self.inner();
         let scale_pct = s.scale_pct.load(Ordering::Relaxed).clamp(50, 200);
         let opacity_pct = s.opacity_pct.load(Ordering::Relaxed).clamp(20, 100);
+        let hx_mm = s.head_offset_x_mm.load(Ordering::Relaxed).clamp(-800, 800);
+        let hy_mm = s.head_offset_y_mm.load(Ordering::Relaxed).clamp(-550, 550);
         let ox_mm = s.ctrl_offset_x_mm.load(Ordering::Relaxed).clamp(-300, 300);
         let oy_mm = s.ctrl_offset_y_mm.load(Ordering::Relaxed).clamp(-300, 300);
         let oz_mm = s.ctrl_offset_z_mm.load(Ordering::Relaxed).clamp(-300, 300);
@@ -279,6 +290,8 @@ impl SharedMemHandle {
             enabled: s.enabled.load(Ordering::Relaxed) != 0,
             anchor: HudAnchor::from_u32(s.anchor.load(Ordering::Relaxed)),
             position: HudPosition::from_u32(s.position.load(Ordering::Relaxed)),
+            head_offset_x_m: hx_mm as f32 / 1000.0,
+            head_offset_y_m: hy_mm as f32 / 1000.0,
             compact_mode: s.compact_mode.load(Ordering::Relaxed) != 0,
             scale: scale_pct as f32 / 100.0,
             opacity: opacity_pct as f32 / 100.0,

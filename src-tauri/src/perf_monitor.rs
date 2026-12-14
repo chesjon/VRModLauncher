@@ -20,7 +20,7 @@ const OPENXR_IMPLICIT_REG_SUBKEY: &str = r"SOFTWARE\Khronos\OpenXR\1\ApiLayers\I
 
 const SHM_NAME: &str = "Local\\VRLauncherPerfHud";
 const SHM_MAGIC: u32 = 0x5652_504D; // "VRPM"
-const SHM_VERSION: u32 = 4;
+const SHM_VERSION: u32 = 5;
 const SENSOR_UNAVAILABLE: u32 = u32::MAX;
 
 const CTRL_FLAG_LEFT_DETECTED: u32 = 1 << 0;
@@ -40,6 +40,8 @@ struct PerfHudSharedMem {
     enabled: AtomicU32,
     anchor: AtomicU32,
     position: AtomicU32,
+    head_offset_x_mm: AtomicI32,
+    head_offset_y_mm: AtomicI32,
     compact_mode: AtomicU32,
     scale_pct: AtomicU32,
     opacity_pct: AtomicU32,
@@ -302,6 +304,8 @@ mod win {
                     (*ptr).enabled.store(0, Ordering::Relaxed);
                     (*ptr).anchor.store(0, Ordering::Relaxed);
                     (*ptr).position.store(0, Ordering::Relaxed);
+                    (*ptr).head_offset_x_mm.store(-280, Ordering::Relaxed);
+                    (*ptr).head_offset_y_mm.store(220, Ordering::Relaxed);
                     (*ptr).compact_mode.store(0, Ordering::Relaxed);
                     (*ptr).scale_pct.store(100, Ordering::Relaxed);
                     (*ptr).opacity_pct.store(85, Ordering::Relaxed);
@@ -423,6 +427,10 @@ mod win {
             }
             s.position
                 .store(position_str_to_u32(&cfg.position), Ordering::Relaxed);
+            s.head_offset_x_mm
+                .store(cfg.head_offset_x_mm.clamp(-800, 800), Ordering::Relaxed);
+            s.head_offset_y_mm
+                .store(cfg.head_offset_y_mm.clamp(-550, 550), Ordering::Relaxed);
             s.compact_mode
                 .store(if cfg.compact_mode { 1 } else { 0 }, Ordering::Relaxed);
             s.scale_pct

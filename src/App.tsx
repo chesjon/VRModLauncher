@@ -27,7 +27,6 @@ import type {
   DownloadProgress,
   GameStatusBundle,
   HudAnchor,
-  HudPosition,
   InstalledModStatus,
   LaunchEvent,
   LauncherInfo,
@@ -41,6 +40,11 @@ import type {
   UserGameSettings,
 } from "./types";
 import { getGameVisual } from "./gameArt";
+import {
+  DEFAULT_HEAD_OFFSET_X_MM,
+  DEFAULT_HEAD_OFFSET_Y_MM,
+  FovPositionPad,
+} from "./components/FovPositionPad";
 
 type TopTab = "library" | "settings";
 
@@ -389,6 +393,8 @@ export default function App() {
           enabled: false,
           anchor: "head",
           position: "top-left",
+          headOffsetXMm: DEFAULT_HEAD_OFFSET_X_MM,
+          headOffsetYMm: DEFAULT_HEAD_OFFSET_Y_MM,
           compactMode: false,
           scalePct: 100,
           opacityPct: 85,
@@ -2100,26 +2106,7 @@ export default function App() {
                   </select>
                 </div>
 
-                {(perfStatus?.settings.anchor ?? "head") === "head" ? (
-                  <div className="setting-row">
-                    <span className="setting-label">HUD Position</span>
-                    <select
-                      className="select"
-                      style={{ width: 170 }}
-                      value={perfStatus?.settings.position ?? "top-left"}
-                      onChange={(e) =>
-                        updatePerfSettings({ position: e.target.value as HudPosition })
-                      }
-                    >
-                      <option value="top-left">Top Left</option>
-                      <option value="top-center">Top Center</option>
-                      <option value="top-right">Top Right</option>
-                      <option value="bottom-left">Bottom Left</option>
-                      <option value="bottom-center">Bottom Center</option>
-                      <option value="bottom-right">Bottom Right</option>
-                    </select>
-                  </div>
-                ) : (
+                {(perfStatus?.settings.anchor ?? "head") !== "head" && (
                   <div className="setting-row">
                     <span className="setting-label">Always Face Headset</span>
                     <PillToggle
@@ -2173,6 +2160,25 @@ export default function App() {
                   />
                 </div>
               </div>
+
+              {(perfStatus?.settings.anchor ?? "head") === "head" && (
+                <FovPositionPad
+                  offsetXMm={perfStatus?.settings.headOffsetXMm ?? DEFAULT_HEAD_OFFSET_X_MM}
+                  offsetYMm={perfStatus?.settings.headOffsetYMm ?? DEFAULT_HEAD_OFFSET_Y_MM}
+                  scalePct={perfStatus?.settings.scalePct ?? 100}
+                  opacityPct={perfStatus?.settings.opacityPct ?? 85}
+                  compactMode={perfStatus?.settings.compactMode ?? false}
+                  onChange={(xMm, yMm) =>
+                    updatePerfSettings({ headOffsetXMm: xMm, headOffsetYMm: yMm })
+                  }
+                  onReset={() =>
+                    updatePerfSettings({
+                      headOffsetXMm: DEFAULT_HEAD_OFFSET_X_MM,
+                      headOffsetYMm: DEFAULT_HEAD_OFFSET_Y_MM,
+                    })
+                  }
+                />
+              )}
 
               {(perfStatus?.settings.anchor === "left-controller" ||
                 perfStatus?.settings.anchor === "right-controller") && (() => {

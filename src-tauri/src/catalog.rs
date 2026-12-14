@@ -56,9 +56,15 @@ pub struct PerfMonitorSettings {
     /// "head" | "left-controller" | "right-controller"
     #[serde(default = "default_hud_anchor")]
     pub anchor: String,
-    /// "top-left" | "top-center" | "top-right" | "bottom-left" | "bottom-center" | "bottom-right"
+    /// Legacy preset ("top-left" | ...), retained for backwards compatibility with older settings.json
     #[serde(default = "default_hud_position")]
     pub position: String,
+    /// Headset (VIEW space) horizontal offset in millimeters at z = -1.0m (-800..800, +X = right)
+    #[serde(default = "default_head_offset_x_mm")]
+    pub head_offset_x_mm: i32,
+    /// Headset (VIEW space) vertical offset in millimeters at z = -1.0m (-550..550, +Y = up)
+    #[serde(default = "default_head_offset_y_mm")]
+    pub head_offset_y_mm: i32,
     #[serde(default)]
     pub compact_mode: bool,
     #[serde(default = "default_hud_scale")]
@@ -92,6 +98,26 @@ fn default_hud_position() -> String {
     "top-left".to_string()
 }
 
+fn default_head_offset_x_mm() -> i32 {
+    -280
+}
+
+fn default_head_offset_y_mm() -> i32 {
+    220
+}
+
+fn legacy_position_to_head_offset_mm(pos: &str) -> (i32, i32) {
+    match pos {
+        "top-left" => (-280, 220),
+        "top-center" => (0, 240),
+        "top-right" => (280, 220),
+        "bottom-left" => (-280, -220),
+        "bottom-center" => (0, -240),
+        "bottom-right" => (280, -220),
+        _ => (-280, 220),
+    }
+}
+
 fn default_hud_scale() -> u32 {
     100
 }
@@ -118,6 +144,8 @@ impl Default for PerfMonitorSettings {
             enabled: false,
             anchor: default_hud_anchor(),
             position: default_hud_position(),
+            head_offset_x_mm: default_head_offset_x_mm(),
+            head_offset_y_mm: default_head_offset_y_mm(),
             compact_mode: false,
             scale_pct: default_hud_scale(),
             opacity_pct: default_hud_opacity(),
@@ -273,7 +301,14 @@ pub fn load_settings() -> AppSettings {
     if let Ok(dir) = app_data_dir() {
         let path = dir.join("settings.json");
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw) {
+            if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) {
+                // Migrate legacy preset position if free-form head offsets were not yet saved
+                if !raw.contains("\"headOffsetXMm\"") && !raw.contains("\"headOffsetYMm\"") {
+                    let (hx, hy) =
+                        legacy_position_to_head_offset_mm(&parsed.perf_monitor.position);
+                    parsed.perf_monitor.head_offset_x_mm = hx;
+                    parsed.perf_monitor.head_offset_y_mm = hy;
+                }
                 return parsed;
             }
         }

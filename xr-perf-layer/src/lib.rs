@@ -95,6 +95,7 @@ struct ActionMeta {
     right_priority: PosePriority,
     left_grab: bool,
     right_grab: bool,
+    has_touch_binding: bool,
     left_subaction_path: Option<xr::Path>,
     right_subaction_path: Option<xr::Path>,
 }
@@ -150,6 +151,7 @@ struct SessionState {
     // In-headset VR placement edit mode state
     edit_override: Option<EditPoseOverride>,
     edit_grab_rel_pose: Option<xr::Posef>,
+    edit_grab_armed: bool,
     last_grabbing: bool,
     last_edit_mode: bool,
     last_config_seq: u32,
@@ -730,6 +732,7 @@ unsafe extern "system" fn hook_create_session(
             right_tracked_now: false,
             edit_override: None,
             edit_grab_rel_pose: None,
+            edit_grab_armed: false,
             last_grabbing: false,
             last_edit_mode: false,
             last_config_seq: initial_cfg.config_seq,
@@ -1042,6 +1045,7 @@ unsafe extern "system" fn hook_create_action(
                     right_priority: right_prio,
                     left_grab: false,
                     right_grab: false,
+                    has_touch_binding: false,
                     left_subaction_path: left_sub,
                     right_subaction_path: right_sub,
                 },
@@ -1136,23 +1140,37 @@ unsafe extern "system" fn hook_suggest_interaction_profile_bindings(
                 );
                 let mut pose_updates: Vec<(u64, Hand, PosePriority)> = Vec::new();
                 let mut grab_updates: Vec<(u64, Hand)> = Vec::new();
+                let mut touch_updates: Vec<u64> = Vec::new();
                 for b in bindings {
                     if let Some(path_str) = xr_path_to_string(p2s, instance, b.binding) {
+                        if path_str.ends_with("/touch") || path_str.ends_with("/proximity") {
+                            touch_updates.push(b.action.into_raw());
+                        }
                         if let Some(hand) = hand_from_path_str(&path_str) {
                             let prio = priority_from_binding_str(&path_str);
                             if prio > PosePriority::None {
                                 pose_updates.push((b.action.into_raw(), hand, prio));
-                            } else if path_str.contains("/input/squeeze/")
-                                || path_str.contains("/input/trigger/")
+                            } else if path_str.ends_with("/input/squeeze/value")
+                                || path_str.ends_with("/input/squeeze/click")
+                                || path_str.ends_with("/input/trigger/value")
+                                || path_str.ends_with("/input/trigger/click")
                             {
                                 grab_updates.push((b.action.into_raw(), hand));
                             }
                         }
                     }
                 }
-                if !pose_updates.is_empty() || !grab_updates.is_empty() {
+                if !pose_updates.is_empty()
+                    || !grab_updates.is_empty()
+                    || !touch_updates.is_empty()
+                {
                     let inst_raw = instance.into_raw();
                     let mut st = STATE.lock();
+                    for act_raw in &touch_updates {
+                        if let Some(meta) = st.actions.get_mut(act_raw) {
+                            meta.has_touch_binding = true;
+                        }
+                    }
                     for (act_raw, hand, prio) in &pose_updates {
                         if let Some(meta) = st.actions.get_mut(act_raw) {
                             match hand {
@@ -1690,7 +1708,9 @@ fn quat_to_euler_yxz_deg(q: xr::Quaternionf) -> (f32, f32, f32) {
     (pitch.to_degrees(), yaw.to_degrees(), roll.to_degrees())
 }
 
-/// Checks if any grip/squeeze or trigger action on `hand` is currently pressed.
+/// Checks if any physical grip/squeeze or trigger press action on `hand` is currently pressed.
+/// Excludes capacitive `/touch` & `/proximity` bindings and ambiguous two-hand actions without
+/// subaction paths, and uses Schmitt-trigger hysteresis (0.75 press / 0.35 release) on floats.
 /// Returns `(has_grab_action, is_currently_pressed)`.
 unsafe fn poll_hand_grab(
     session: xr::Session,
@@ -1698,10 +1718,20 @@ unsafe fn poll_hand_grab(
     actions: &HashMap<u64, ActionMeta>,
     instance_raw: u64,
     hand: Hand,
+    was_grabbing: bool,
 ) -> (bool, bool) {
-    let mut found_any = false;
+    let float_threshold = if was_grabbing { 0.35 } else { 0.75 };
+    let mut found_float = false;
+    let mut float_pressed = false;
+    let mut found_bool = false;
+    let mut bool_pressed = false;
+
     for (&act_raw, meta) in actions {
-        if meta.instance_raw != instance_raw {
+        if meta.instance_raw != instance_raw || meta.has_touch_binding {
+            continue;
+        }
+        // Skip ambiguous actions bound to both hands without subaction paths
+        if meta.subaction_path_count == 0 && meta.left_grab && meta.right_grab {
             continue;
         }
         let matches_hand = match hand {
@@ -1732,10 +1762,12 @@ unsafe fn poll_hand_grab(
                     last_change_time: xr::Time::from_nanos(0),
                     is_active: xr::FALSE,
                 };
-                if get_float(session, &get_info, &mut state) == xr::Result::SUCCESS {
-                    found_any = true;
-                    if state.is_active == xr::TRUE && state.current_state > 0.55 {
-                        return (true, true);
+                if get_float(session, &get_info, &mut state) == xr::Result::SUCCESS
+                    && state.is_active == xr::TRUE
+                {
+                    found_float = true;
+                    if state.current_state > float_threshold {
+                        float_pressed = true;
                     }
                 }
             }
@@ -1749,16 +1781,27 @@ unsafe fn poll_hand_grab(
                     last_change_time: xr::Time::from_nanos(0),
                     is_active: xr::FALSE,
                 };
-                if get_bool(session, &get_info, &mut state) == xr::Result::SUCCESS {
-                    found_any = true;
-                    if state.is_active == xr::TRUE && state.current_state == xr::TRUE {
-                        return (true, true);
+                if get_bool(session, &get_info, &mut state) == xr::Result::SUCCESS
+                    && state.is_active == xr::TRUE
+                {
+                    found_bool = true;
+                    if state.current_state == xr::TRUE {
+                        bool_pressed = true;
                     }
                 }
             }
         }
     }
-    (found_any, false)
+
+    // Prefer analog float actions (squeeze/value, trigger/value) when present so we never rely on
+    // runtime-synthesized boolean clicks unless no float action is active.
+    if found_float {
+        (true, float_pressed)
+    } else if found_bool {
+        (true, bool_pressed)
+    } else {
+        (false, false)
+    }
 }
 
 unsafe extern "system" fn hook_wait_frame(
@@ -1929,8 +1972,22 @@ unsafe extern "system" fn hook_end_frame(
                 HudAnchor::Head => (None, Hand::Right, None),
             };
 
-            let (grab_ready, grab_down) =
-                poll_hand_grab(session, dispatch, actions, sess.instance_raw, edit_hand);
+            if !sess.last_edit_mode {
+                sess.edit_grab_armed = false;
+            }
+
+            let (grab_ready, raw_grab_down) = poll_hand_grab(
+                session,
+                dispatch,
+                actions,
+                sess.instance_raw,
+                edit_hand,
+                sess.last_grabbing,
+            );
+            if !raw_grab_down {
+                sess.edit_grab_armed = true;
+            }
+            let grab_down = raw_grab_down && sess.edit_grab_armed;
             if grab_ready {
                 edit_flags |= EDIT_FLAG_GRAB_READY;
             }
@@ -2046,6 +2103,7 @@ unsafe extern "system" fn hook_end_frame(
         } else {
             sess.edit_override = None;
             sess.edit_grab_rel_pose = None;
+            sess.edit_grab_armed = false;
         }
 
         if let Some(ref shm_handle) = shm {
@@ -2150,9 +2208,12 @@ unsafe extern "system" fn hook_end_frame(
             let aspect = HUD_HEIGHT as f32 / HUD_WIDTH as f32;
 
             let build_head_quad = || {
-                let (ox, oy) = cfg.position.view_offset();
+                let ox = cfg.head_offset_x_m;
+                let oy = cfg.head_offset_y_m;
+                let vis_h = if cfg.compact_mode { 72 } else { HUD_HEIGHT };
+                let head_aspect = vis_h as f32 / HUD_WIDTH as f32;
                 let base_width_m = 0.28 * cfg.scale;
-                let base_height_m = base_width_m * aspect;
+                let base_height_m = base_width_m * head_aspect;
                 xr::CompositionLayerQuad {
                     ty: xr::CompositionLayerQuad::TYPE,
                     next: ptr::null(),
@@ -2166,7 +2227,7 @@ unsafe extern "system" fn hook_end_frame(
                             offset: xr::Offset2Di { x: 0, y: 0 },
                             extent: xr::Extent2Di {
                                 width: HUD_WIDTH as i32,
-                                height: HUD_HEIGHT as i32,
+                                height: vis_h as i32,
                             },
                         },
                         image_array_index: 0,
