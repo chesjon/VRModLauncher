@@ -1,6 +1,6 @@
 [package]
 name = "vr-launcher"
-version = "0.1.5"
+version = "0.1.6"
 description = "Universal UEVR Mod Launcher"
 authors = ["chesjon"]
 edition = "2021"
