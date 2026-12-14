@@ -1,6 +1,7 @@
-//! Pure-Rust anti-aliased RGBA8 software rasterizer for the VR Launcher OpenXR Performance HUD.
+//! Pure-Rust anti-aliased premultiplied RGBA8 software rasterizer for the VR Launcher OpenXR Performance HUD.
 //!
-//! Layout (`800 x 480` Full Dashboard / `800 x 72` Compact Bar):
+//! Layout (`800 x 480` logical -> `1200 x 720` 1.5x supersampled Full Dashboard /
+//! `1200 x 108` Compact Bar):
 //! - Left column: Anti-aliased circular FPS ring gauge vs target Hz + 2x2 percentile mini-cards (AVG, P95, P99, P99.9)
 //! - Right column: GPU FRAMETIME & CPU FRAMETIME gradient-filled line graphs with budget line & spike bars
 //! - Bottom strip: 5-column hardware bar (GPU TEMP, GPU LOAD, VRAM, CPU LOAD, CPUS LOAD) with progress meters
@@ -12,8 +13,14 @@ use crate::metrics::{TelemetrySnapshot, GRAPH_SAMPLES};
 use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
 
-pub const HUD_WIDTH: u32 = 800;
-pub const HUD_HEIGHT: u32 = 480;
+const LOGICAL_WIDTH: f32 = 800.0;
+const LOGICAL_HEIGHT: f32 = 480.0;
+const LOGICAL_COMPACT_HEIGHT: f32 = 72.0;
+const HUD_SCALE: f32 = 1.5;
+
+pub const HUD_WIDTH: u32 = 1200; // 800 * 1.5
+pub const HUD_HEIGHT: u32 = 720; // 480 * 1.5
+pub const HUD_COMPACT_HEIGHT: u32 = 108; // 72 * 1.5
 
 #[derive(Clone, Copy)]
 struct Rgba(u8, u8, u8, u8);
@@ -96,19 +103,21 @@ impl FontBank {
     }
 
     fn measure_width(&mut self, slot: FontSlot, text: &str, px: f32, tracking: f32) -> f32 {
+        let px_scaled = px * HUD_SCALE;
+        let tracking_scaled = tracking * HUD_SCALE;
         let mut w = 0.0f32;
         let count = text.chars().count();
         for (i, ch) in text.chars().enumerate() {
-            if let Some((m, _)) = self.get_glyph(slot, ch, px) {
+            if let Some((m, _)) = self.get_glyph(slot, ch, px_scaled) {
                 w += m.advance_width;
                 if i + 1 < count {
-                    w += tracking;
+                    w += tracking_scaled;
                 }
             } else {
-                w += px * 0.55;
+                w += px_scaled * 0.55;
             }
         }
-        w
+        w / HUD_SCALE
     }
 }
 
@@ -134,49 +143,53 @@ impl HudCanvas {
         self.pixels.fill(0);
     }
 
+    /// Premultiplied Porter-Duff `SRC_OVER` blend of straight-alpha source `c` into
+    /// premultiplied RGBA8 destination buffer `pixels` at physical coordinates `(x, y)`.
     #[inline]
-    fn blend_pixel(&mut self, x: i32, y: i32, c: Rgba) {
+    fn blend_pixel_buf(pixels: &mut [u8], x: i32, y: i32, c: Rgba) {
         if x < 0 || y < 0 || x >= HUD_WIDTH as i32 || y >= HUD_HEIGHT as i32 || c.3 == 0 {
             return;
         }
         let idx = ((y as u32 * HUD_WIDTH + x as u32) * 4) as usize;
         if c.3 == 255 {
-            self.pixels[idx] = c.0;
-            self.pixels[idx + 1] = c.1;
-            self.pixels[idx + 2] = c.2;
-            self.pixels[idx + 3] = 255;
+            pixels[idx] = c.0;
+            pixels[idx + 1] = c.1;
+            pixels[idx + 2] = c.2;
+            pixels[idx + 3] = 255;
             return;
         }
         let sa = c.3 as u32;
-        let da = self.pixels[idx + 3] as u32;
         let inv_sa = 255 - sa;
-        let out_a = sa + (da * inv_sa) / 255;
-        if out_a == 0 {
-            return;
-        }
-        let blend = |sc: u8, dc: u8| -> u8 {
-            let num = (sc as u32 * sa) + (dc as u32 * da * inv_sa) / 255;
-            (num / out_a).min(255) as u8
-        };
-        self.pixels[idx] = blend(c.0, self.pixels[idx]);
-        self.pixels[idx + 1] = blend(c.1, self.pixels[idx + 1]);
-        self.pixels[idx + 2] = blend(c.2, self.pixels[idx + 2]);
-        self.pixels[idx + 3] = out_a.min(255) as u8;
+        pixels[idx] = ((c.0 as u32 * sa + pixels[idx] as u32 * inv_sa + 127) / 255).min(255) as u8;
+        pixels[idx + 1] =
+            ((c.1 as u32 * sa + pixels[idx + 1] as u32 * inv_sa + 127) / 255).min(255) as u8;
+        pixels[idx + 2] =
+            ((c.2 as u32 * sa + pixels[idx + 2] as u32 * inv_sa + 127) / 255).min(255) as u8;
+        pixels[idx + 3] = (sa + (pixels[idx + 3] as u32 * inv_sa + 127) / 255).min(255) as u8;
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, c: Rgba) {
+        Self::blend_pixel_buf(&mut self.pixels, x, y, c);
     }
 
     #[inline]
     fn blend_cov(&mut self, x: i32, y: i32, c: Rgba, cov: f32) {
         let a = (c.3 as f32 * cov.clamp(0.0, 1.0)).round() as u8;
         if a > 0 {
-            self.blend_pixel(x, y, Rgba(c.0, c.1, c.2, a));
+            Self::blend_pixel_buf(&mut self.pixels, x, y, Rgba(c.0, c.1, c.2, a));
         }
     }
 
-    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgba) {
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(HUD_WIDTH as i32);
-        let y1 = (y + h).min(HUD_HEIGHT as i32);
+    fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
+        let px0 = (x * HUD_SCALE).round() as i32;
+        let py0 = (y * HUD_SCALE).round() as i32;
+        let pw = (w * HUD_SCALE).round().max(1.0) as i32;
+        let ph = (h * HUD_SCALE).round().max(1.0) as i32;
+        let x0 = px0.max(0);
+        let y0 = py0.max(0);
+        let x1 = (px0 + pw).min(HUD_WIDTH as i32);
+        let y1 = (py0 + ph).min(HUD_HEIGHT as i32);
         for py in y0..y1 {
             for px in x0..x1 {
                 self.blend_pixel(px, py, c);
@@ -198,7 +211,7 @@ impl HudCanvas {
         (ox * ox + oy * oy).sqrt() - r
     }
 
-    /// Anti-aliased rounded rectangle with optional 1px border.
+    /// Anti-aliased rounded rectangle with optional border (logical coordinates).
     fn draw_rounded_card(
         &mut self,
         x: f32,
@@ -209,6 +222,13 @@ impl HudCanvas {
         fill: Rgba,
         border: Option<(f32, Rgba)>,
     ) {
+        let x = x * HUD_SCALE;
+        let y = y * HUD_SCALE;
+        let w = w * HUD_SCALE;
+        let h = h * HUD_SCALE;
+        let r = r * HUD_SCALE;
+        let border = border.map(|(bw, bcol)| (bw * HUD_SCALE, bcol));
+
         let cx = x + w * 0.5;
         let cy = y + h * 0.5;
         let hx = w * 0.5;
@@ -240,8 +260,11 @@ impl HudCanvas {
         }
     }
 
-    /// Anti-aliased filled circle (for status dots).
+    /// Anti-aliased filled circle (for status dots, logical coordinates).
     fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: Rgba) {
+        let cx = cx * HUD_SCALE;
+        let cy = cy * HUD_SCALE;
+        let r = r * HUD_SCALE;
         let x0 = ((cx - r - 1.0).floor() as i32).max(0);
         let y0 = ((cy - r - 1.0).floor() as i32).max(0);
         let x1 = ((cx + r + 1.0).ceil() as i32).min(HUD_WIDTH as i32);
@@ -259,7 +282,7 @@ impl HudCanvas {
         }
     }
 
-    /// Anti-aliased circular progress ring gauge (clockwise from 12 o'clock).
+    /// Anti-aliased circular progress ring gauge (clockwise from 12 o'clock, logical coordinates).
     fn draw_ring_gauge(
         &mut self,
         cx: f32,
@@ -270,22 +293,34 @@ impl HudCanvas {
         track_col: Rgba,
         fill_col: Rgba,
     ) {
-        let half_t = thickness * 0.5;
-        let outer_r = radius + half_t;
+        let cx_px = cx * HUD_SCALE;
+        let cy_px = cy * HUD_SCALE;
+        let radius_px = radius * HUD_SCALE;
+        let half_t_px = thickness * 0.5 * HUD_SCALE;
+        let outer_r = radius_px + half_t_px;
+        let inner_bound = (radius_px - half_t_px - 0.6).max(0.0);
+        let outer_bound = outer_r + 0.6;
+        let inner_bound_sq = inner_bound * inner_bound;
+        let outer_bound_sq = outer_bound * outer_bound;
         let progress = progress.clamp(0.0, 1.0);
         let max_angle = progress * std::f32::consts::TAU;
 
-        let x0 = ((cx - outer_r - 2.0).floor() as i32).max(0);
-        let y0 = ((cy - outer_r - 2.0).floor() as i32).max(0);
-        let x1 = ((cx + outer_r + 2.0).ceil() as i32).min(HUD_WIDTH as i32);
-        let y1 = ((cy + outer_r + 2.0).ceil() as i32).min(HUD_HEIGHT as i32);
+        let x0 = ((cx_px - outer_r - 2.0).floor() as i32).max(0);
+        let y0 = ((cy_px - outer_r - 2.0).floor() as i32).max(0);
+        let x1 = ((cx_px + outer_r + 2.0).ceil() as i32).min(HUD_WIDTH as i32);
+        let y1 = ((cy_px + outer_r + 2.0).ceil() as i32).min(HUD_HEIGHT as i32);
 
         for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy_px;
+            let dy2 = dy * dy;
             for px in x0..x1 {
-                let dx = px as f32 + 0.5 - cx;
-                let dy = py as f32 + 0.5 - cy;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let ring_d = (dist - radius).abs() - half_t;
+                let dx = px as f32 + 0.5 - cx_px;
+                let dist_sq = dx * dx + dy2;
+                if dist_sq < inner_bound_sq || dist_sq > outer_bound_sq {
+                    continue;
+                }
+                let dist = dist_sq.sqrt();
+                let ring_d = (dist - radius_px).abs() - half_t_px;
                 let ring_cov = (0.5 - ring_d).clamp(0.0, 1.0);
                 if ring_cov <= 0.0 {
                     continue;
@@ -309,8 +344,9 @@ impl HudCanvas {
             }
         }
 
-        // Smooth rounded end-caps when partially filled
+        // Smooth rounded end-caps when partially filled (in logical coords -> fill_circle scales)
         if progress > 0.01 && progress < 0.995 {
+            let half_t = thickness * 0.5;
             self.fill_circle(cx, cy - radius, half_t, fill_col);
             let ex = cx + max_angle.sin() * radius;
             let ey = cy - max_angle.cos() * radius;
@@ -318,9 +354,13 @@ impl HudCanvas {
         }
     }
 
-    /// Anti-aliased line segment (for frametime curve).
+    /// Anti-aliased line segment (for frametime curve, logical coordinates).
     fn draw_aa_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, c: Rgba) {
-        let half_t = thickness * 0.5;
+        let x0 = x0 * HUD_SCALE;
+        let y0 = y0 * HUD_SCALE;
+        let x1 = x1 * HUD_SCALE;
+        let y1 = y1 * HUD_SCALE;
+        let half_t = thickness * 0.5 * HUD_SCALE;
         let min_x = (x0.min(x1) - half_t - 1.0).floor().max(0.0) as i32;
         let max_x = (x0.max(x1) + half_t + 1.0).ceil().min(HUD_WIDTH as f32) as i32;
         let min_y = (y0.min(y1) - half_t - 1.0).floor().max(0.0) as i32;
@@ -328,18 +368,24 @@ impl HudCanvas {
 
         let vx = x1 - x0;
         let vy = y1 - y0;
-        let len2 = (vx * vx + vy * vy).max(1e-6);
+        let inv_len2 = 1.0 / (vx * vx + vy * vy).max(1e-6);
+        let max_d = half_t + 0.5;
+        let max_d2 = max_d * max_d;
 
         for py in min_y..max_y {
+            let wy = py as f32 + 0.5 - y0;
             for px in min_x..max_x {
                 let wx = px as f32 + 0.5 - x0;
-                let wy = py as f32 + 0.5 - y0;
-                let t = ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0);
+                let t = ((wx * vx + wy * vy) * inv_len2).clamp(0.0, 1.0);
                 let proj_x = x0 + t * vx;
                 let proj_y = y0 + t * vy;
                 let dx = px as f32 + 0.5 - proj_x;
                 let dy = py as f32 + 0.5 - proj_y;
-                let d = (dx * dx + dy * dy).sqrt() - half_t;
+                let d2 = dx * dx + dy * dy;
+                if d2 >= max_d2 {
+                    continue;
+                }
+                let d = d2.sqrt() - half_t;
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.0 {
                     self.blend_cov(px, py, c, cov);
@@ -348,7 +394,7 @@ impl HudCanvas {
         }
     }
 
-    /// Draws anti-aliased text with baseline at `baseline_y`.
+    /// Draws anti-aliased text with baseline at `baseline_y` (logical coordinates, zero-alloc glyph lookup).
     fn draw_text(
         &mut self,
         slot: FontSlot,
@@ -359,21 +405,29 @@ impl HudCanvas {
         tracking: f32,
         color: Rgba,
     ) {
-        let mut pen_x = x;
+        let mut pen_x = x * HUD_SCALE;
+        let baseline_px = baseline_y * HUD_SCALE;
+        let px_scaled = px * HUD_SCALE;
+        let tracking_scaled = tracking * HUD_SCALE;
+
+        let fonts = &mut self.fonts;
+        let pixels = &mut self.pixels;
+
         for ch in text.chars() {
-            let glyph_data = self
-                .fonts
-                .get_glyph(slot, ch, px)
-                .map(|(m, b)| (*m, b.to_vec()));
-            if let Some((m, bmp)) = glyph_data {
+            if let Some((m, bmp)) = fonts.get_glyph(slot, ch, px_scaled) {
                 let gx = (pen_x + m.xmin as f32).round() as i32;
-                let gy = (baseline_y - m.height as f32 - m.ymin as f32).round() as i32;
-                for row in 0..m.height {
-                    for col in 0..m.width {
-                        let cov = bmp[row * m.width + col];
+                let gy = (baseline_px - m.height as f32 - m.ymin as f32).round() as i32;
+                let w = m.width;
+                let h = m.height;
+                let adv = m.advance_width;
+                for row in 0..h {
+                    let row_off = row * w;
+                    for col in 0..w {
+                        let cov = bmp[row_off + col];
                         if cov > 0 {
-                            let a = ((cov as u32 * color.3 as u32) / 255) as u8;
-                            self.blend_pixel(
+                            let a = ((cov as u32 * color.3 as u32 + 127) / 255) as u8;
+                            Self::blend_pixel_buf(
+                                pixels,
                                 gx + col as i32,
                                 gy + row as i32,
                                 Rgba(color.0, color.1, color.2, a),
@@ -381,9 +435,9 @@ impl HudCanvas {
                         }
                     }
                 }
-                pen_x += m.advance_width + tracking;
+                pen_x += adv + tracking_scaled;
             } else {
-                pen_x += px * 0.55;
+                pen_x += px_scaled * 0.55;
             }
         }
     }
@@ -429,14 +483,11 @@ impl HudCanvas {
         budget_ms: f32,
         line_col: Rgba,
     ) {
-        // Compute clean Y-axis ceiling (multiple of 6ms, >= 18ms)
-        let mut max_seen = budget_ms * 1.4;
-        for &v in history.iter().take(history_len) {
-            if v > max_seen {
-                max_seen = v;
-            }
-        }
-        let max_ms = ((max_seen / 6.0).ceil() * 6.0).clamp(18.0, 48.0);
+        // Fixed Y-axis ceiling locked to ~2x display budget (rounded to a multiple of 3 ms
+        // so all 3 tick intervals are exact integers and the budget line stays at a constant
+        // visual height regardless of transient spikes).
+        // e.g. 120Hz -> 18ms (0/6/12/18), 90Hz -> 24ms (0/8/16/24), 72Hz -> 30ms (0/10/20/30).
+        let max_ms = ((budget_ms * 2.0 / 3.0).ceil() * 3.0).clamp(15.0, 36.0);
         let step_ms = max_ms / 3.0;
 
         // Horizontal gridlines & Y-axis labels (0, 6, 12, 18...)
@@ -445,26 +496,23 @@ impl HudCanvas {
             let ty = gy + gh - (tick as f32 / 3.0) * gh;
             let lbl = format!("{:.0}", val);
             self.draw_text_right(FontSlot::MonoBold, gx - 10.0, ty + 4.0, &lbl, 12.0, 0.0, COL_MUTED);
-            self.fill_rect(
-                gx as i32,
-                ty.round() as i32,
-                gw as i32,
-                1,
-                Rgba(255, 255, 255, 16),
-            );
+            self.fill_rect(gx, ty, gw, 1.0, Rgba(255, 255, 255, 16));
         }
 
         // Amber dashed target budget line
-        let budget_y = (gy + gh - (budget_ms / max_ms).clamp(0.0, 1.0) * gh).round() as i32;
-        for px in (gx as i32..(gx + gw) as i32).step_by(8) {
-            self.fill_rect(px, budget_y, 4, 1, Rgba(210, 168, 64, 115));
+        let budget_y = gy + gh - (budget_ms / max_ms).clamp(0.0, 1.0) * gh;
+        let mut dash_x = gx;
+        while dash_x < gx + gw {
+            let dash_w = (gx + gw - dash_x).min(4.0);
+            self.fill_rect(dash_x, budget_y, dash_w, 1.0, Rgba(210, 168, 64, 115));
+            dash_x += 8.0;
         }
 
         if history_len < 2 {
             return;
         }
 
-        // Compute screen points for all samples
+        // Compute logical screen points for all samples
         let mut pts: Vec<(f32, f32, f32)> = Vec::with_capacity(history_len);
         let start_slot = GRAPH_SAMPLES - history_len;
         for i in 0..history_len {
@@ -476,20 +524,24 @@ impl HudCanvas {
             pts.push((px, py, ms));
         }
 
-        // Soft vertical gradient fill under the curve (non-overlapping pixel columns)
-        let base_y = (gy + gh).round() as i32;
+        // Soft vertical gradient fill under the curve (in physical pixel columns)
+        let gx_px = gx * HUD_SCALE;
+        let gx_end_px = (gx + gw) * HUD_SCALE;
+        let base_y_px = ((gy + gh) * HUD_SCALE).round() as i32;
         for seg in pts.windows(2) {
-            let (x0, y0, _) = seg[0];
-            let (x1, y1, _) = seg[1];
-            let ix0 = x0.round().max(gx) as i32;
-            let ix1 = x1.round().min(gx + gw) as i32;
+            let x0 = seg[0].0 * HUD_SCALE;
+            let y0 = seg[0].1 * HUD_SCALE;
+            let x1 = seg[1].0 * HUD_SCALE;
+            let y1 = seg[1].1 * HUD_SCALE;
+            let ix0 = x0.round().max(gx_px) as i32;
+            let ix1 = x1.round().min(gx_end_px) as i32;
             let span = (x1 - x0).max(1e-4);
             for px in ix0..ix1 {
                 let t = ((px as f32 - x0) / span).clamp(0.0, 1.0);
                 let curve_y = y0 + t * (y1 - y0);
                 let top_y = curve_y.ceil() as i32;
-                let col_h = (base_y - top_y).max(1) as f32;
-                for py in top_y..base_y {
+                let col_h = (base_y_px - top_y).max(1) as f32;
+                for py in top_y..base_y_px {
                     let v = 1.0 - ((py - top_y) as f32 / col_h);
                     // Subtle smooth fade from ~24% alpha at curve down to 2% at bottom
                     let alpha = ((v * v * 0.24 + 0.02) * 255.0).round() as u8;
@@ -511,9 +563,7 @@ impl HudCanvas {
                 } else {
                     COL_AMBER
                 };
-                let sx = px.round() as i32 - 1;
-                let sy = py.round() as i32;
-                self.fill_rect(sx, sy, 3, (base_y - sy).max(1), spike_col);
+                self.fill_rect(px - 1.0, py, 2.5, (gy + gh - py).max(1.0), spike_col);
             }
         }
     }
@@ -540,20 +590,20 @@ impl HudCanvas {
             self.draw_rounded_card(
                 6.0,
                 4.0,
-                HUD_WIDTH as f32 - 12.0,
+                LOGICAL_WIDTH - 12.0,
                 62.0,
                 14.0,
                 outer_bg,
                 Some((1.5, border_outer)),
             );
             self.draw_text(FontSlot::UiRegular, 92.0, 42.0, "FPS", 13.0, 1.0, COL_LABEL);
-            self.fill_rect(144, 18, 1, 34, divider_col);
+            self.fill_rect(144.0, 18.0, 1.0, 34.0, divider_col);
             self.draw_text(FontSlot::UiRegular, 162.0, 42.0, "GPU", 13.0, 0.8, COL_LABEL);
-            self.fill_rect(306, 18, 1, 34, divider_col);
+            self.fill_rect(306.0, 18.0, 1.0, 34.0, divider_col);
             self.draw_text(FontSlot::UiRegular, 324.0, 42.0, "CPU", 13.0, 0.8, COL_LABEL);
-            self.fill_rect(468, 18, 1, 34, divider_col);
+            self.fill_rect(468.0, 18.0, 1.0, 34.0, divider_col);
             self.draw_text(FontSlot::UiRegular, 486.0, 42.0, "VRAM", 13.0, 0.8, COL_LABEL);
-            self.fill_rect(612, 18, 1, 34, divider_col);
+            self.fill_rect(612.0, 18.0, 1.0, 34.0, divider_col);
             self.draw_rounded_card(
                 712.0,
                 19.0,
@@ -572,8 +622,8 @@ impl HudCanvas {
         self.draw_rounded_card(
             4.0,
             4.0,
-            HUD_WIDTH as f32 - 8.0,
-            HUD_HEIGHT as f32 - 8.0,
+            LOGICAL_WIDTH - 8.0,
+            LOGICAL_HEIGHT - 8.0,
             18.0,
             outer_bg,
             Some((1.5, border_outer)),
@@ -753,13 +803,7 @@ impl HudCanvas {
         for (i, label) in cell_labels.iter().enumerate() {
             let cx = bot_x + i as f32 * cell_w;
             if i > 0 {
-                self.fill_rect(
-                    cx.round() as i32,
-                    (bot_y + 12.0) as i32,
-                    1,
-                    (bot_h - 24.0) as i32,
-                    divider_col,
-                );
+                self.fill_rect(cx, bot_y + 12.0, 1.0, bot_h - 24.0, divider_col);
             }
             self.draw_text(
                 FontSlot::UiRegular,
@@ -799,8 +843,13 @@ impl HudCanvas {
             self.backdrop_key = Some(key);
         }
 
-        // Fast memcpy of static backdrop (~0.08 ms) — only dynamic elements drawn below!
-        self.pixels.copy_from_slice(&self.backdrop);
+        // Fast memcpy of static backdrop (compact mode only touches the top HUD_COMPACT_HEIGHT rows)
+        if compact {
+            let compact_bytes = (HUD_WIDTH * HUD_COMPACT_HEIGHT * 4) as usize;
+            self.pixels[..compact_bytes].copy_from_slice(&self.backdrop[..compact_bytes]);
+        } else {
+            self.pixels.copy_from_slice(&self.backdrop);
+        }
 
         let load_color = |pct: u32| -> Rgba {
             if pct >= 90 {
@@ -1095,11 +1144,79 @@ impl HudCanvas {
         }
     }
 
+    /// Copies a logical rectangle from `self.backdrop` into `self.pixels` for fast dirty-rect updates.
+    fn restore_backdrop_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let x0 = ((x * HUD_SCALE).floor() as i32).clamp(0, HUD_WIDTH as i32) as usize;
+        let y0 = ((y * HUD_SCALE).floor() as i32).clamp(0, HUD_HEIGHT as i32) as usize;
+        let x1 = (((x + w) * HUD_SCALE).ceil() as i32).clamp(0, HUD_WIDTH as i32) as usize;
+        let y1 = (((y + h) * HUD_SCALE).ceil() as i32).clamp(0, HUD_HEIGHT as i32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let row_bytes = (x1 - x0) * 4;
+        let stride = (HUD_WIDTH as usize) * 4;
+        for py in y0..y1 {
+            let start = py * stride + x0 * 4;
+            self.pixels[start..start + row_bytes]
+                .copy_from_slice(&self.backdrop[start..start + row_bytes]);
+        }
+    }
+
+    /// Fast-path redraw that updates ONLY the two frametime line graphs in Full Dashboard mode,
+    /// leaving the static chrome, ring gauge, and latched numeric readouts untouched.
+    /// Returns `false` if a full `render()` is required instead (e.g. backdrop not initialized).
+    pub fn render_graphs_only(
+        &mut self,
+        snap: &TelemetrySnapshot,
+        api: GraphicsApiKind,
+        opacity: f32,
+    ) -> bool {
+        let bg_alpha = (opacity.clamp(0.2, 1.0) * 242.0).round() as u8;
+        if self.backdrop_key != Some((false, bg_alpha, api)) {
+            return false;
+        }
+
+        let right_x = 260.0;
+        let right_w = 520.0;
+        let gpu_y = 20.0;
+        let cpu_y = 198.0;
+
+        // Restore only the two graph plot + Y-axis label regions from the static backdrop
+        self.restore_backdrop_rect(right_x + 12.0, gpu_y + 42.0, right_w - 24.0, 114.0);
+        self.draw_line_graph(
+            right_x + 48.0,
+            gpu_y + 52.0,
+            right_w - 68.0,
+            92.0,
+            &snap.gpu_history_ms,
+            snap.history_len,
+            snap.budget_ms,
+            COL_CYAN,
+        );
+
+        self.restore_backdrop_rect(right_x + 12.0, cpu_y + 42.0, right_w - 24.0, 114.0);
+        self.draw_line_graph(
+            right_x + 48.0,
+            cpu_y + 52.0,
+            right_w - 68.0,
+            92.0,
+            &snap.cpu_history_ms,
+            snap.history_len,
+            snap.budget_ms,
+            COL_INDIGO,
+        );
+        true
+    }
+
     /// Draws an unmistakable in-headset visual border and status pill when VR Placement Edit Mode is active.
     pub fn draw_edit_mode_overlay(&mut self, compact: bool, grabbing: bool, edit_hand_name: &str) {
         let accent = if grabbing { COL_CYAN } else { COL_AMBER };
-        let h = if compact { 72.0 } else { HUD_HEIGHT as f32 };
-        let w = HUD_WIDTH as f32;
+        let h = if compact {
+            LOGICAL_COMPACT_HEIGHT
+        } else {
+            LOGICAL_HEIGHT
+        };
+        let w = LOGICAL_WIDTH;
 
         // Crisp 3.5px glowing frame around the HUD
         self.draw_rounded_card(
@@ -1210,7 +1327,22 @@ mod tests {
             canvas.render(&snap, GraphicsApiKind::D3D12, false, 0.92);
         }
         let avg_full_us = t0.elapsed().as_micros() as f64 / 200.0;
-        println!("Full 800x480 HUD steady-state render: {:.1} us ({:.3} ms)", avg_full_us, avg_full_us / 1000.0);
+        println!(
+            "Full {HUD_WIDTH}x{HUD_HEIGHT} HUD steady-state render: {:.1} us ({:.3} ms)",
+            avg_full_us,
+            avg_full_us / 1000.0
+        );
+
+        let tg = std::time::Instant::now();
+        for _ in 0..200 {
+            assert!(canvas.render_graphs_only(&snap, GraphicsApiKind::D3D12, 0.92));
+        }
+        let avg_graphs_us = tg.elapsed().as_micros() as f64 / 200.0;
+        println!(
+            "Graphs-only {HUD_WIDTH}x{HUD_HEIGHT} dirty-rect render: {:.1} us ({:.3} ms)",
+            avg_graphs_us,
+            avg_graphs_us / 1000.0
+        );
         std::fs::write(format!("{out_dir}/hud_full.rgba"), &canvas.pixels).unwrap();
 
         canvas.render(&snap, GraphicsApiKind::D3D12, true, 0.92);
@@ -1219,7 +1351,11 @@ mod tests {
             canvas.render(&snap, GraphicsApiKind::D3D12, true, 0.92);
         }
         let avg_compact_us = t1.elapsed().as_micros() as f64 / 200.0;
-        println!("Compact 800x72 HUD steady-state render: {:.1} us ({:.3} ms)", avg_compact_us, avg_compact_us / 1000.0);
+        println!(
+            "Compact {HUD_WIDTH}x{HUD_COMPACT_HEIGHT} HUD steady-state render: {:.1} us ({:.3} ms)",
+            avg_compact_us,
+            avg_compact_us / 1000.0
+        );
         std::fs::write(format!("{out_dir}/hud_compact.rgba"), &canvas.pixels).unwrap();
     }
 }

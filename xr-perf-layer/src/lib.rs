@@ -6,13 +6,15 @@
 //! and communicates live settings & telemetry with VR Launcher over shared memory.
 
 mod d3d_upload;
+mod gpu_timer;
 mod hud_render;
 mod hw_sensors;
 mod ipc;
 mod metrics;
 
 use d3d_upload::{D3D11Uploader, D3D12Uploader, GraphicsUploader};
-use hud_render::{HudCanvas, HUD_HEIGHT, HUD_WIDTH};
+use gpu_timer::{D3D11GpuTimer, D3D12GpuTimer, GpuTimer};
+use hud_render::{HudCanvas, HUD_COMPACT_HEIGHT, HUD_HEIGHT, HUD_WIDTH};
 use hw_sensors::HardwareSensors;
 use ipc::{
     GraphicsApiKind, HudAnchor, HudConfigSnapshot, SharedMemHandle, CTRL_FLAG_LEFT_DETECTED,
@@ -35,7 +37,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_F11};
 
 const LAYER_NAME: &str = "XR_APILAYER_VR_LAUNCHER_perf_monitor";
-const HUD_UPDATE_INTERVAL_MS: u128 = 200; // 5 Hz HUD redraw & telemetry publish
+const HUD_REDRAW_INTERVAL_MS: u128 = 33; // ~30 Hz smooth graph redraws in full mode
+const HUD_NUMBERS_INTERVAL_MS: u128 = 125; // 8 Hz numeric readout refresh (avoids digit flicker) & compact bar redraw
+const TELEMETRY_SHM_INTERVAL_MS: u128 = 100; // 10 Hz telemetry publish to desktop launcher UI
 
 struct InstanceDispatch {
     next_get_instance_proc_addr: pfn::GetInstanceProcAddr,
@@ -132,10 +136,13 @@ struct SessionState {
     local_space: xr::Space,
     swapchain: xr::Swapchain,
     uploader: Option<GraphicsUploader>,
+    gpu_timer: Option<GpuTimer>,
     sensors: HardwareSensors,
     canvas: HudCanvas,
     metrics: FrameMetrics,
     last_hud_update: Option<Instant>,
+    last_numbers_update: Option<Instant>,
+    last_shm_update: Option<Instant>,
     has_uploaded_once: bool,
     last_config: HudConfigSnapshot,
     hotkey_was_down: bool,
@@ -693,6 +700,12 @@ unsafe extern "system" fn hook_create_session(
         }
     }
 
+    let gpu_timer = match api_kind {
+        GraphicsApiKind::D3D11 => D3D11GpuTimer::new(device_ptr).map(GpuTimer::D3D11),
+        GraphicsApiKind::D3D12 => D3D12GpuTimer::new(device_ptr, queue_ptr).map(GpuTimer::D3D12),
+        GraphicsApiKind::Unknown => None,
+    };
+
     let sensors = match api_kind {
         GraphicsApiKind::D3D11 => HardwareSensors::new_d3d11(device_ptr),
         GraphicsApiKind::D3D12 => HardwareSensors::new_d3d12(device_ptr),
@@ -715,10 +728,13 @@ unsafe extern "system" fn hook_create_session(
             local_space,
             swapchain,
             uploader,
+            gpu_timer,
             sensors,
             canvas: HudCanvas::new(),
             metrics: FrameMetrics::new(),
             last_hud_update: None,
+            last_numbers_update: None,
+            last_shm_update: None,
             has_uploaded_once: false,
             last_config: initial_cfg,
             hotkey_was_down: false,
@@ -763,6 +779,7 @@ unsafe extern "system" fn hook_destroy_session(session: xr::Session) -> xr::Resu
                 s.left_ctrl_space.map(|c| c.space),
                 s.right_ctrl_space.map(|c| c.space),
                 s.uploader,
+                s.gpu_timer,
             ))
         })
     };
@@ -777,9 +794,11 @@ unsafe extern "system" fn hook_destroy_session(session: xr::Session) -> xr::Resu
         left_sp,
         right_sp,
         uploader,
+        gpu_timer,
     )) = cleanup
     {
         // Drop COM references before destroying swapchain & session
+        drop(gpu_timer);
         drop(uploader);
         if sc != xr::Swapchain::NULL {
             let _ = destroy_sc(sc);
@@ -1844,6 +1863,9 @@ unsafe extern "system" fn hook_begin_frame(
             return xr::Result::ERROR_HANDLE_INVALID;
         };
         sess.metrics.on_begin_frame();
+        if let Some(ref mut timer) = sess.gpu_timer {
+            timer.begin_frame();
+        }
         let inst_raw = sess.instance_raw;
         st.instances.get(&inst_raw).map(|d| d.begin_frame)
     };
@@ -1930,8 +1952,9 @@ unsafe extern "system" fn hook_end_frame(
             ctrl_flags |= CTRL_FLAG_RIGHT_TRACKED;
         }
 
+        let hw_gpu_ms = sess.gpu_timer.as_mut().and_then(|t| t.end_frame());
         let hw = sess.sensors.latest();
-        sess.metrics.on_end_frame(hw);
+        sess.metrics.on_end_frame(hw, hw_gpu_ms);
 
         // Check in-game hotkey: Ctrl + F11 toggles HUD visibility on the fly
         let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
@@ -2121,42 +2144,81 @@ unsafe extern "system" fn hook_end_frame(
         sess.last_config_seq = cfg.config_seq;
 
         let now = Instant::now();
-        let should_refresh = config_changed
-            || !sess.has_uploaded_once
-            || sess
-                .last_hud_update
-                .map(|t| now.saturating_duration_since(t).as_millis() >= HUD_UPDATE_INTERVAL_MS)
-                .unwrap_or(true);
+        let redraw_interval_ms = if cfg.compact_mode {
+            HUD_NUMBERS_INTERVAL_MS
+        } else {
+            HUD_REDRAW_INTERVAL_MS
+        };
+        let should_redraw_hud = cfg.enabled
+            && sess.swapchain != xr::Swapchain::NULL
+            && (config_changed
+                || !sess.has_uploaded_once
+                || sess
+                    .last_hud_update
+                    .map(|t| now.saturating_duration_since(t).as_millis() >= redraw_interval_ms)
+                    .unwrap_or(true));
+        let should_publish_shm = sess
+            .last_shm_update
+            .map(|t| now.saturating_duration_since(t).as_millis() >= TELEMETRY_SHM_INTERVAL_MS)
+            .unwrap_or(true);
 
-        if should_refresh {
-            let snap = sess.metrics.snapshot(sess.sensors.latest());
-            sess.last_hud_update = Some(now);
+        if should_redraw_hud || should_publish_shm {
+            let live_snap = sess.metrics.snapshot(sess.sensors.latest());
 
-            // Publish live telemetry to VR Launcher desktop UI
-            if let Some(ref shm_handle) = shm {
-                shm_handle.write_telemetry(
-                    true,
-                    std::process::id(),
-                    sess.api_kind,
-                    ctrl_flags,
-                    &snap,
-                );
+            // Publish live telemetry to VR Launcher desktop UI at 10 Hz
+            if should_publish_shm {
+                sess.last_shm_update = Some(now);
+                if let Some(ref shm_handle) = shm {
+                    shm_handle.write_telemetry(
+                        true,
+                        std::process::id(),
+                        sess.api_kind,
+                        ctrl_flags,
+                        &live_snap,
+                    );
+                }
             }
 
             // Rasterize & upload HUD texture only when enabled
-            if cfg.enabled && sess.swapchain != xr::Swapchain::NULL {
+            if should_redraw_hud {
+                sess.last_hud_update = Some(now);
+                let in_ctrl_edit = cfg.edit_mode
+                    && (cfg.anchor == HudAnchor::LeftController
+                        || cfg.anchor == HudAnchor::RightController);
+                let should_full_redraw = config_changed
+                    || !sess.has_uploaded_once
+                    || cfg.compact_mode
+                    || in_ctrl_edit
+                    || sess
+                        .last_numbers_update
+                        .map(|t| {
+                            now.saturating_duration_since(t).as_millis() >= HUD_NUMBERS_INTERVAL_MS
+                        })
+                        .unwrap_or(true);
+
                 if let Some(ref mut uploader) = sess.uploader {
-                    sess.canvas
-                        .render(&snap, sess.api_kind, cfg.compact_mode, cfg.opacity);
-                    if cfg.edit_mode
-                        && (cfg.anchor == HudAnchor::LeftController
-                            || cfg.anchor == HudAnchor::RightController)
-                    {
-                        sess.canvas.draw_edit_mode_overlay(
+                    let did_graphs_only = if !should_full_redraw {
+                        sess.canvas
+                            .render_graphs_only(&live_snap, sess.api_kind, cfg.opacity)
+                    } else {
+                        false
+                    };
+
+                    if !did_graphs_only {
+                        sess.last_numbers_update = Some(now);
+                        sess.canvas.render(
+                            &live_snap,
+                            sess.api_kind,
                             cfg.compact_mode,
-                            is_grabbing,
-                            edit_hand_label,
+                            cfg.opacity,
                         );
+                        if in_ctrl_edit {
+                            sess.canvas.draw_edit_mode_overlay(
+                                cfg.compact_mode,
+                                is_grabbing,
+                                edit_hand_label,
+                            );
+                        }
                     }
 
                     let acq_info = xr::SwapchainImageAcquireInfo {
@@ -2205,20 +2267,22 @@ unsafe extern "system" fn hook_end_frame(
             && (*frame_end_info).layer_count > 0
             && !(*frame_end_info).layers.is_null()
         {
-            let aspect = HUD_HEIGHT as f32 / HUD_WIDTH as f32;
+            let vis_h = if cfg.compact_mode {
+                HUD_COMPACT_HEIGHT
+            } else {
+                HUD_HEIGHT
+            };
+            let quad_aspect = vis_h as f32 / HUD_WIDTH as f32;
 
             let build_head_quad = || {
                 let ox = cfg.head_offset_x_m;
                 let oy = cfg.head_offset_y_m;
-                let vis_h = if cfg.compact_mode { 72 } else { HUD_HEIGHT };
-                let head_aspect = vis_h as f32 / HUD_WIDTH as f32;
                 let base_width_m = 0.28 * cfg.scale;
-                let base_height_m = base_width_m * head_aspect;
+                let base_height_m = base_width_m * quad_aspect;
                 xr::CompositionLayerQuad {
                     ty: xr::CompositionLayerQuad::TYPE,
                     next: ptr::null(),
-                    layer_flags: xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                        | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                    layer_flags: xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA,
                     space: sess.view_space,
                     eye_visibility: xr::EyeVisibility::BOTH,
                     sub_image: xr::SwapchainSubImage {
@@ -2250,7 +2314,7 @@ unsafe extern "system" fn hook_end_frame(
             let build_ctrl_quad = |ctrl_pose: xr::Posef| {
                 // Controller-attached HUD uses smartwatch/forearm scale (~12 cm wide at 100%)
                 let base_width_m = 0.12 * cfg.scale;
-                let base_height_m = base_width_m * aspect;
+                let base_height_m = base_width_m * quad_aspect;
 
                 let (ox_m, oy_m, oz_m, pitch_deg, yaw_deg, roll_deg) =
                     if let Some(ov) = sess.edit_override {
@@ -2314,8 +2378,7 @@ unsafe extern "system" fn hook_end_frame(
                 xr::CompositionLayerQuad {
                     ty: xr::CompositionLayerQuad::TYPE,
                     next: ptr::null(),
-                    layer_flags: xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                        | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                    layer_flags: xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA,
                     space: base_space,
                     eye_visibility: xr::EyeVisibility::BOTH,
                     sub_image: xr::SwapchainSubImage {
@@ -2324,7 +2387,7 @@ unsafe extern "system" fn hook_end_frame(
                             offset: xr::Offset2Di { x: 0, y: 0 },
                             extent: xr::Extent2Di {
                                 width: HUD_WIDTH as i32,
-                                height: HUD_HEIGHT as i32,
+                                height: vis_h as i32,
                             },
                         },
                         image_array_index: 0,

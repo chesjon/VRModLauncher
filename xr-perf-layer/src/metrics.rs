@@ -112,6 +112,9 @@ pub struct FrameMetrics {
     ema_cpu_render_ms: f32,
     ema_wait_ms: f32,
 
+    // Latest hardware GPU timestamp measurement (from D3D11/D3D12 queries)
+    last_hw_gpu_ms: Option<f32>,
+
     // Ring buffers for GPU & CPU sparkline graphs
     gpu_history: [f32; GRAPH_SAMPLES],
     cpu_history: [f32; GRAPH_SAMPLES],
@@ -143,6 +146,7 @@ impl FrameMetrics {
             ema_cpu_app_ms: 0.0,
             ema_cpu_render_ms: 0.0,
             ema_wait_ms: 0.0,
+            last_hw_gpu_ms: None,
             gpu_history: [0.0; GRAPH_SAMPLES],
             cpu_history: [0.0; GRAPH_SAMPLES],
             history_head: 0,
@@ -169,7 +173,7 @@ impl FrameMetrics {
         self.begin_start = Some(Instant::now());
     }
 
-    pub fn on_end_frame(&mut self, hw: HardwareTelemetry) {
+    pub fn on_end_frame(&mut self, hw: HardwareTelemetry, hw_gpu_ms: Option<f32>) {
         let now = Instant::now();
         self.total_frames = self.total_frames.wrapping_add(1);
 
@@ -242,10 +246,17 @@ impl FrameMetrics {
         let cpu_app_ms = (frame_ms - wait_ms).max(thread_cpu_ms).clamp(0.1, frame_ms);
         let cpu_render_ms = thread_cpu_ms.max(submit_ms).clamp(0.0, cpu_app_ms);
 
-        // 5. GPU frametime: derived from hardware GPU engine utilization * frame interval
-        let gpu_ms = match hw.gpu_load_pct {
-            Some(load_pct) => (frame_ms * (load_pct as f32 / 100.0)).clamp(0.1, frame_ms),
-            None => cpu_app_ms,
+        // 5. GPU frametime: prefer true per-frame D3D11/D3D12 hardware GPU timestamp queries;
+        //    fall back to NVML utilization * frame interval only until/unless queries are unavailable.
+        if let Some(measured) = hw_gpu_ms {
+            self.last_hw_gpu_ms = Some(measured);
+        }
+        let gpu_ms = match hw_gpu_ms.or(self.last_hw_gpu_ms) {
+            Some(measured) => measured.clamp(0.05, 250.0),
+            None => match hw.gpu_load_pct {
+                Some(load_pct) => (frame_ms * (load_pct as f32 / 100.0)).clamp(0.1, frame_ms),
+                None => cpu_app_ms,
+            },
         };
 
         // 6. Missed / reprojected frame detection (> 1.25x display period)
@@ -253,8 +264,10 @@ impl FrameMetrics {
             self.dropped_frames = self.dropped_frames.wrapping_add(1);
         }
 
-        // Exponential moving averages for readable HUD numbers
-        const ALPHA: f32 = 0.12;
+        // Frame-rate-independent exponential moving averages for readable, responsive HUD numbers
+        // (tau = 65 ms -> ~0.157 alpha at 90 Hz, ~0.289 at 45 Hz reprojection).
+        const EMA_TAU_MS: f32 = 65.0;
+        let alpha = (1.0 - (-frame_ms / EMA_TAU_MS).exp()).clamp(0.05, 0.65);
         if self.total_frames <= 3 {
             self.ema_frame_ms = frame_ms;
             self.ema_gpu_ms = gpu_ms;
@@ -262,11 +275,11 @@ impl FrameMetrics {
             self.ema_cpu_render_ms = cpu_render_ms;
             self.ema_wait_ms = wait_ms;
         } else {
-            self.ema_frame_ms = self.ema_frame_ms * (1.0 - ALPHA) + frame_ms * ALPHA;
-            self.ema_gpu_ms = self.ema_gpu_ms * (1.0 - ALPHA) + gpu_ms * ALPHA;
-            self.ema_cpu_app_ms = self.ema_cpu_app_ms * (1.0 - ALPHA) + cpu_app_ms * ALPHA;
-            self.ema_cpu_render_ms = self.ema_cpu_render_ms * (1.0 - ALPHA) + cpu_render_ms * ALPHA;
-            self.ema_wait_ms = self.ema_wait_ms * (1.0 - ALPHA) + wait_ms * ALPHA;
+            self.ema_frame_ms = self.ema_frame_ms * (1.0 - alpha) + frame_ms * alpha;
+            self.ema_gpu_ms = self.ema_gpu_ms * (1.0 - alpha) + gpu_ms * alpha;
+            self.ema_cpu_app_ms = self.ema_cpu_app_ms * (1.0 - alpha) + cpu_app_ms * alpha;
+            self.ema_cpu_render_ms = self.ema_cpu_render_ms * (1.0 - alpha) + cpu_render_ms * alpha;
+            self.ema_wait_ms = self.ema_wait_ms * (1.0 - alpha) + wait_ms * alpha;
         }
 
         // Push to GPU & CPU sparkline ring buffers
@@ -283,10 +296,10 @@ impl FrameMetrics {
             self.frame_window_ms.pop_front();
         }
 
-        // 1-second rolling window for live FPS
+        // 0.5-second rolling window for responsive live FPS
         self.frame_timestamps.push_back(now);
         while let Some(&front) = self.frame_timestamps.front() {
-            if now.saturating_duration_since(front).as_secs_f32() > 1.0 {
+            if now.saturating_duration_since(front).as_secs_f32() > 0.5 {
                 self.frame_timestamps.pop_front();
             } else {
                 break;
@@ -413,7 +426,7 @@ mod tests {
                 acc = acc.wrapping_add(1);
                 std::hint::black_box(acc);
             }
-            metrics.on_end_frame(hw.clone());
+            metrics.on_end_frame(hw.clone(), None);
         }
 
         let snap = metrics.snapshot(hw);
@@ -437,5 +450,28 @@ mod tests {
             max_ms < 8.0,
             "detected quantization spike: max cpu_app_ms={max_ms:.2} (avg={avg_ms:.2})"
         );
+    }
+
+    #[test]
+    fn hw_gpu_timestamps_spike_and_drop_immediately_on_graph() {
+        let mut metrics = FrameMetrics::new();
+        let hw = HardwareTelemetry {
+            gpu_load_pct: Some(99), // stale high NVML load should be ignored once HW timestamps arrive
+            ..Default::default()
+        };
+
+        for i in 0..10 {
+            let gpu_sample = if i == 5 { 14.5 } else { 6.2 };
+            metrics.on_end_frame(hw.clone(), Some(gpu_sample));
+        }
+
+        let snap = metrics.snapshot(hw);
+        assert_eq!(snap.history_len, 10);
+        assert!((snap.gpu_history_ms[4] - 6.2).abs() < 0.01);
+        assert!((snap.gpu_history_ms[5] - 14.5).abs() < 0.01);
+        assert!((snap.gpu_history_ms[6] - 6.2).abs() < 0.01);
+        assert!((snap.gpu_history_ms[9] - 6.2).abs() < 0.01);
+        // Smoothed readout should be much closer to 6.2 than 14.5 after 4 normal frames.
+        assert!(snap.gpu_ms < 10.0, "expected EMA gpu_ms to decay, got {}", snap.gpu_ms);
     }
 }
