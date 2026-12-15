@@ -15,7 +15,7 @@ use windows::Win32::System::Memory::{
 
 pub const SHM_NAME: &str = "Local\\VRLauncherPerfHud";
 pub const SHM_MAGIC: u32 = 0x5652_504D; // "VRPM"
-pub const SHM_VERSION: u32 = 5;
+pub const SHM_VERSION: u32 = 6;
 pub const SENSOR_UNAVAILABLE: u32 = u32::MAX;
 
 pub const CTRL_FLAG_LEFT_DETECTED: u32 = 1 << 0;
@@ -84,6 +84,46 @@ impl HudPosition {
     }
 }
 
+/// HUD display mode: Full dashboard, Compact bar, or ultra-light FPS-only pill.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HudDisplayMode {
+    Full = 0,
+    Compact = 1,
+    FpsOnly = 2,
+}
+
+impl HudDisplayMode {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Compact,
+            2 => Self::FpsOnly,
+            _ => Self::Full,
+        }
+    }
+}
+
+/// Corner where the HUD is composited on the desktop mirror / recording.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordingCorner {
+    TopLeft = 0,
+    TopRight = 1,
+    BottomLeft = 2,
+    BottomRight = 3,
+}
+
+impl RecordingCorner {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::TopRight,
+            2 => Self::BottomLeft,
+            3 => Self::BottomRight,
+            _ => Self::TopLeft,
+        }
+    }
+}
+
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsApiKind {
@@ -103,9 +143,11 @@ pub struct PerfHudSharedMem {
     pub position: AtomicU32,
     pub head_offset_x_mm: AtomicI32,
     pub head_offset_y_mm: AtomicI32,
-    pub compact_mode: AtomicU32,
+    pub display_mode: AtomicU32,
     pub scale_pct: AtomicU32,
     pub opacity_pct: AtomicU32,
+    pub show_in_recordings: AtomicU32,
+    pub recording_corner: AtomicU32,
     pub ctrl_offset_x_mm: AtomicI32,
     pub ctrl_offset_y_mm: AtomicI32,
     pub ctrl_offset_z_mm: AtomicI32,
@@ -160,9 +202,11 @@ pub struct HudConfigSnapshot {
     pub position: HudPosition,
     pub head_offset_x_m: f32,
     pub head_offset_y_m: f32,
-    pub compact_mode: bool,
+    pub display_mode: HudDisplayMode,
     pub scale: f32,
     pub opacity: f32,
+    pub show_in_recordings: bool,
+    pub recording_corner: RecordingCorner,
     pub ctrl_offset_x_m: f32,
     pub ctrl_offset_y_m: f32,
     pub ctrl_offset_z_m: f32,
@@ -182,9 +226,11 @@ impl Default for HudConfigSnapshot {
             position: HudPosition::TopLeft,
             head_offset_x_m: -0.28,
             head_offset_y_m: 0.22,
-            compact_mode: false,
+            display_mode: HudDisplayMode::Full,
             scale: 1.0,
             opacity: 0.85,
+            show_in_recordings: false,
+            recording_corner: RecordingCorner::TopLeft,
             ctrl_offset_x_m: 0.0,
             ctrl_offset_y_m: 0.07,
             ctrl_offset_z_m: 0.04,
@@ -238,9 +284,11 @@ impl SharedMemHandle {
                     .store(HudPosition::TopLeft as u32, Ordering::Relaxed);
                 (*ptr).head_offset_x_mm.store(-280, Ordering::Relaxed);
                 (*ptr).head_offset_y_mm.store(220, Ordering::Relaxed);
-                (*ptr).compact_mode.store(0, Ordering::Relaxed);
+                (*ptr).display_mode.store(HudDisplayMode::Full as u32, Ordering::Relaxed);
                 (*ptr).scale_pct.store(100, Ordering::Relaxed);
                 (*ptr).opacity_pct.store(85, Ordering::Relaxed);
+                (*ptr).show_in_recordings.store(0, Ordering::Relaxed);
+                (*ptr).recording_corner.store(RecordingCorner::TopLeft as u32, Ordering::Relaxed);
                 (*ptr).ctrl_offset_x_mm.store(0, Ordering::Relaxed);
                 (*ptr).ctrl_offset_y_mm.store(70, Ordering::Relaxed);
                 (*ptr).ctrl_offset_z_mm.store(40, Ordering::Relaxed);
@@ -292,9 +340,11 @@ impl SharedMemHandle {
             position: HudPosition::from_u32(s.position.load(Ordering::Relaxed)),
             head_offset_x_m: hx_mm as f32 / 1000.0,
             head_offset_y_m: hy_mm as f32 / 1000.0,
-            compact_mode: s.compact_mode.load(Ordering::Relaxed) != 0,
+            display_mode: HudDisplayMode::from_u32(s.display_mode.load(Ordering::Relaxed)),
             scale: scale_pct as f32 / 100.0,
             opacity: opacity_pct as f32 / 100.0,
+            show_in_recordings: s.show_in_recordings.load(Ordering::Relaxed) != 0,
+            recording_corner: RecordingCorner::from_u32(s.recording_corner.load(Ordering::Relaxed)),
             ctrl_offset_x_m: ox_mm as f32 / 1000.0,
             ctrl_offset_y_m: oy_mm as f32 / 1000.0,
             ctrl_offset_z_m: oz_mm as f32 / 1000.0,

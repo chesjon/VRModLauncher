@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import type { HudDisplayMode } from "../types";
 
 export const FOV_HALF_X_MM = 800; // ±0.80m at z = -1.0m (~77° H usable FOV)
 export const FOV_HALF_Y_MM = 550; // ±0.55m at z = -1.0m (~58° V usable FOV)
@@ -6,8 +7,10 @@ export const DEFAULT_HEAD_OFFSET_X_MM = -280;
 export const DEFAULT_HEAD_OFFSET_Y_MM = 220;
 
 const BASE_HUD_WIDTH_MM = 280;
+const BASE_FPS_ONLY_WIDTH_MM = 72;
 const FULL_ASPECT = 480 / 800;
 const COMPACT_ASPECT = 72 / 800;
+const FPS_ONLY_ASPECT = 60 / 120;
 const SNAP_THRESHOLD_MM = 14;
 const LIVE_PUSH_INTERVAL_MS = 50;
 
@@ -16,7 +19,7 @@ interface FovPositionPadProps {
   offsetYMm: number;
   scalePct: number;
   opacityPct: number;
-  compactMode: boolean;
+  displayMode: HudDisplayMode;
   onChange: (xMm: number, yMm: number) => void;
   onReset: () => void;
 }
@@ -34,7 +37,7 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
   offsetYMm,
   scalePct,
   opacityPct,
-  compactMode,
+  displayMode,
   onChange,
   onReset,
 }) => {
@@ -68,8 +71,15 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
   }, []);
 
   const scale = clamp(scalePct, 50, 200) / 100;
-  const hudWmm = BASE_HUD_WIDTH_MM * scale;
-  const hudHmm = hudWmm * (compactMode ? COMPACT_ASPECT : FULL_ASPECT);
+  const hudWmm =
+    (displayMode === "fps-only" ? BASE_FPS_ONLY_WIDTH_MM : BASE_HUD_WIDTH_MM) * scale;
+  const hudHmm =
+    hudWmm *
+    (displayMode === "fps-only"
+      ? FPS_ONLY_ASPECT
+      : displayMode === "compact"
+      ? COMPACT_ASPECT
+      : FULL_ASPECT);
 
   const maxX = Math.max(0, Math.round(FOV_HALF_X_MM - hudWmm / 2));
   const maxY = Math.max(0, Math.round(FOV_HALF_Y_MM - hudHmm / 2));
@@ -277,19 +287,29 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
 
           {/* Draggable HUD overlay preview */}
           <div
-            className={`fov-hud-box ${compactMode ? "compact" : "full"} ${
-              dragging ? "dragging" : ""
-            }`}
+            className={`fov-hud-box ${displayMode} ${dragging ? "dragging" : ""}`}
             style={{
               left: `${leftPct}%`,
               top: `${topPct}%`,
               width: `${hudWidthPct}%`,
-              height: compactMode ? undefined : `${hudHeightPct}%`,
-              minHeight: compactMode ? Math.max(16, hudHeightPct * 2.4) : 24,
-              backgroundColor: `rgba(11, 16, 24, ${clamp(opacityPct, 20, 100) / 100})`,
+              height: displayMode === "full" ? `${hudHeightPct}%` : undefined,
+              minHeight:
+                displayMode === "compact"
+                  ? Math.max(16, hudHeightPct * 2.4)
+                  : displayMode === "fps-only"
+                  ? Math.max(18, hudHeightPct * 1.4)
+                  : 24,
+              backgroundColor:
+                displayMode === "fps-only"
+                  ? "transparent"
+                  : `rgba(11, 16, 24, ${clamp(opacityPct, 20, 100) / 100})`,
             }}
           >
-            {compactMode ? (
+            {displayMode === "fps-only" ? (
+              <div className="fov-hud-fps-only-inner">
+                <span className="fov-hud-fps-num">90</span>
+              </div>
+            ) : displayMode === "compact" ? (
               <div className="fov-hud-compact-inner">
                 <span className="fov-hud-fps-num">90</span>
                 <span className="fov-hud-chip">GPU</span>
@@ -314,7 +334,7 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
 
       <div className="muted" style={{ fontSize: 11.5 }}>
         Tip: Hold <span className="mono">Alt</span> while dragging to disable center-axis
-        snapping. The overlay scales live with the HUD Scale &amp; Compact Mode toggles above.
+        snapping. The overlay scales live with the HUD Scale &amp; Display Mode settings above.
       </div>
     </div>
   );

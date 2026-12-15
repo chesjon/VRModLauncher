@@ -20,7 +20,7 @@ const OPENXR_IMPLICIT_REG_SUBKEY: &str = r"SOFTWARE\Khronos\OpenXR\1\ApiLayers\I
 
 const SHM_NAME: &str = "Local\\VRLauncherPerfHud";
 const SHM_MAGIC: u32 = 0x5652_504D; // "VRPM"
-const SHM_VERSION: u32 = 5;
+const SHM_VERSION: u32 = 6;
 const SENSOR_UNAVAILABLE: u32 = u32::MAX;
 
 const CTRL_FLAG_LEFT_DETECTED: u32 = 1 << 0;
@@ -42,9 +42,11 @@ struct PerfHudSharedMem {
     position: AtomicU32,
     head_offset_x_mm: AtomicI32,
     head_offset_y_mm: AtomicI32,
-    compact_mode: AtomicU32,
+    display_mode: AtomicU32,
     scale_pct: AtomicU32,
     opacity_pct: AtomicU32,
+    show_in_recordings: AtomicU32,
+    recording_corner: AtomicU32,
     ctrl_offset_x_mm: AtomicI32,
     ctrl_offset_y_mm: AtomicI32,
     ctrl_offset_z_mm: AtomicI32,
@@ -197,6 +199,24 @@ fn position_str_to_u32(pos: &str) -> u32 {
     }
 }
 
+fn display_mode_str_to_u32(mode: &str, legacy_compact: bool) -> u32 {
+    match mode {
+        "compact" => 1,
+        "fps-only" => 2,
+        "full" => 0,
+        _ => if legacy_compact { 1 } else { 0 },
+    }
+}
+
+fn recording_corner_str_to_u32(corner: &str) -> u32 {
+    match corner {
+        "top-right" => 1,
+        "bottom-left" => 2,
+        "bottom-right" => 3,
+        _ => 0,
+    }
+}
+
 fn layer_dir() -> Result<PathBuf, String> {
     let dir = app_data_dir()?.join("openxr-layer");
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create openxr-layer dir: {e}"))?;
@@ -306,9 +326,11 @@ mod win {
                     (*ptr).position.store(0, Ordering::Relaxed);
                     (*ptr).head_offset_x_mm.store(-280, Ordering::Relaxed);
                     (*ptr).head_offset_y_mm.store(220, Ordering::Relaxed);
-                    (*ptr).compact_mode.store(0, Ordering::Relaxed);
+                    (*ptr).display_mode.store(0, Ordering::Relaxed);
                     (*ptr).scale_pct.store(100, Ordering::Relaxed);
                     (*ptr).opacity_pct.store(85, Ordering::Relaxed);
+                    (*ptr).show_in_recordings.store(0, Ordering::Relaxed);
+                    (*ptr).recording_corner.store(0, Ordering::Relaxed);
                     (*ptr).ctrl_offset_x_mm.store(0, Ordering::Relaxed);
                     (*ptr).ctrl_offset_y_mm.store(70, Ordering::Relaxed);
                     (*ptr).ctrl_offset_z_mm.store(40, Ordering::Relaxed);
@@ -431,12 +453,22 @@ mod win {
                 .store(cfg.head_offset_x_mm.clamp(-800, 800), Ordering::Relaxed);
             s.head_offset_y_mm
                 .store(cfg.head_offset_y_mm.clamp(-550, 550), Ordering::Relaxed);
-            s.compact_mode
-                .store(if cfg.compact_mode { 1 } else { 0 }, Ordering::Relaxed);
+            s.display_mode.store(
+                display_mode_str_to_u32(&cfg.display_mode, cfg.compact_mode),
+                Ordering::Relaxed,
+            );
             s.scale_pct
                 .store(cfg.scale_pct.clamp(50, 200), Ordering::Relaxed);
             s.opacity_pct
                 .store(cfg.opacity_pct.clamp(20, 100), Ordering::Relaxed);
+            s.show_in_recordings.store(
+                if cfg.show_in_recordings { 1 } else { 0 },
+                Ordering::Relaxed,
+            );
+            s.recording_corner.store(
+                recording_corner_str_to_u32(&cfg.recording_corner),
+                Ordering::Relaxed,
+            );
             s.ctrl_offset_x_mm
                 .store(cfg.ctrl_offset_x_mm.clamp(-300, 300), Ordering::Relaxed);
             s.ctrl_offset_y_mm

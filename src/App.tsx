@@ -27,6 +27,7 @@ import type {
   DownloadProgress,
   GameStatusBundle,
   HudAnchor,
+  HudDisplayMode,
   InstalledModStatus,
   LaunchEvent,
   LauncherInfo,
@@ -34,6 +35,7 @@ import type {
   ModReleaseInfo,
   PerfMonitorSettings,
   PerfMonitorStatus,
+  RecordingCorner,
   UevrConnectionState,
   UevrReleaseInfo,
   UevrSource,
@@ -396,8 +398,11 @@ export default function App() {
           headOffsetXMm: DEFAULT_HEAD_OFFSET_X_MM,
           headOffsetYMm: DEFAULT_HEAD_OFFSET_Y_MM,
           compactMode: false,
+          displayMode: "full",
           scalePct: 100,
           opacityPct: 85,
+          showInRecordings: false,
+          recordingCorner: "top-left",
           ctrlOffsetXMm: 0,
           ctrlOffsetYMm: 70,
           ctrlOffsetZMm: 40,
@@ -2118,12 +2123,26 @@ export default function App() {
                 )}
 
                 <div className="setting-row">
-                  <span className="setting-label">Compact Bar Mode</span>
-                  <PillToggle
-                    label="Compact Bar Mode"
-                    checked={perfStatus?.settings.compactMode ?? false}
-                    onChange={(next) => updatePerfSettings({ compactMode: next })}
-                  />
+                  <span className="setting-label">Display Mode</span>
+                  <select
+                    className="select"
+                    style={{ width: 170 }}
+                    value={
+                      perfStatus?.settings.displayMode ??
+                      (perfStatus?.settings.compactMode ? "compact" : "full")
+                    }
+                    onChange={(e) => {
+                      const mode = e.target.value as HudDisplayMode;
+                      updatePerfSettings({
+                        displayMode: mode,
+                        compactMode: mode === "compact",
+                      });
+                    }}
+                  >
+                    <option value="full">Full Dashboard</option>
+                    <option value="compact">Compact Bar</option>
+                    <option value="fps-only">FPS Only</option>
+                  </select>
                 </div>
 
                 <div className="setting-row">
@@ -2161,13 +2180,54 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="divider" />
+
+              <div className="setting-row">
+                <div>
+                  <span className="setting-label">Show in Recordings &amp; Desktop Mirror</span>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                    Composites the HUD onto the game&apos;s desktop window (DX11 &amp; DX12) so it
+                    appears in NVIDIA Overlay and OBS recordings. Toggles live mid-game.
+                  </div>
+                </div>
+                <PillToggle
+                  label="Show in Recordings and Desktop Mirror"
+                  checked={perfStatus?.settings.showInRecordings ?? false}
+                  onChange={(next) => updatePerfSettings({ showInRecordings: next })}
+                />
+              </div>
+
+              {(perfStatus?.settings.showInRecordings ?? false) && (
+                <div className="setting-row" style={{ marginTop: 10 }}>
+                  <span className="setting-label">Recording Overlay Corner</span>
+                  <select
+                    className="select"
+                    style={{ width: 170 }}
+                    value={perfStatus?.settings.recordingCorner ?? "top-left"}
+                    onChange={(e) =>
+                      updatePerfSettings({
+                        recordingCorner: e.target.value as RecordingCorner,
+                      })
+                    }
+                  >
+                    <option value="top-left">Top Left</option>
+                    <option value="top-right">Top Right</option>
+                    <option value="bottom-left">Bottom Left</option>
+                    <option value="bottom-right">Bottom Right</option>
+                  </select>
+                </div>
+              )}
+
               {(perfStatus?.settings.anchor ?? "head") === "head" && (
                 <FovPositionPad
                   offsetXMm={perfStatus?.settings.headOffsetXMm ?? DEFAULT_HEAD_OFFSET_X_MM}
                   offsetYMm={perfStatus?.settings.headOffsetYMm ?? DEFAULT_HEAD_OFFSET_Y_MM}
                   scalePct={perfStatus?.settings.scalePct ?? 100}
                   opacityPct={perfStatus?.settings.opacityPct ?? 85}
-                  compactMode={perfStatus?.settings.compactMode ?? false}
+                  displayMode={
+                    perfStatus?.settings.displayMode ??
+                    (perfStatus?.settings.compactMode ? "compact" : "full")
+                  }
                   onChange={(xMm, yMm) =>
                     updatePerfSettings({ headOffsetXMm: xMm, headOffsetYMm: yMm })
                   }

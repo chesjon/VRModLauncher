@@ -67,10 +67,19 @@ pub struct PerfMonitorSettings {
     pub head_offset_y_mm: i32,
     #[serde(default)]
     pub compact_mode: bool,
+    /// "full" | "compact" | "fps-only"
+    #[serde(default = "default_display_mode")]
+    pub display_mode: String,
     #[serde(default = "default_hud_scale")]
     pub scale_pct: u32,
     #[serde(default = "default_hud_opacity")]
     pub opacity_pct: u32,
+    /// Composite the performance HUD onto the game's desktop mirror swapchain so it appears in recordings (NVIDIA Overlay, OBS)
+    #[serde(default)]
+    pub show_in_recordings: bool,
+    /// Corner of the desktop mirror / recording ("top-left" | "top-right" | "bottom-left" | "bottom-right")
+    #[serde(default = "default_recording_corner")]
+    pub recording_corner: String,
     /// Controller-relative offset in millimeters (X: right, Y: up, Z: back toward wrist)
     #[serde(default)]
     pub ctrl_offset_x_mm: i32,
@@ -122,6 +131,14 @@ fn default_hud_scale() -> u32 {
     100
 }
 
+fn default_display_mode() -> String {
+    "full".to_string()
+}
+
+fn default_recording_corner() -> String {
+    "top-left".to_string()
+}
+
 fn default_hud_opacity() -> u32 {
     85
 }
@@ -147,8 +164,11 @@ impl Default for PerfMonitorSettings {
             head_offset_x_mm: default_head_offset_x_mm(),
             head_offset_y_mm: default_head_offset_y_mm(),
             compact_mode: false,
+            display_mode: default_display_mode(),
             scale_pct: default_hud_scale(),
             opacity_pct: default_hud_opacity(),
+            show_in_recordings: false,
+            recording_corner: default_recording_corner(),
             ctrl_offset_x_mm: 0,
             ctrl_offset_y_mm: default_ctrl_offset_y_mm(),
             ctrl_offset_z_mm: default_ctrl_offset_z_mm(),
@@ -308,6 +328,10 @@ pub fn load_settings() -> AppSettings {
                         legacy_position_to_head_offset_mm(&parsed.perf_monitor.position);
                     parsed.perf_monitor.head_offset_x_mm = hx;
                     parsed.perf_monitor.head_offset_y_mm = hy;
+                }
+                // Migrate legacy compactMode boolean if displayMode was not yet saved
+                if !raw.contains("\"displayMode\"") && parsed.perf_monitor.compact_mode {
+                    parsed.perf_monitor.display_mode = "compact".to_string();
                 }
                 return parsed;
             }

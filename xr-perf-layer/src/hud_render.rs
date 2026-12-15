@@ -8,7 +8,7 @@
 //!
 //! Uses `fontdue` with Windows system fonts (`Segoe UI` / `Consolas`) cached per glyph for crisp VR legibility.
 
-use crate::ipc::GraphicsApiKind;
+use crate::ipc::{GraphicsApiKind, HudDisplayMode};
 use crate::metrics::{TelemetrySnapshot, GRAPH_SAMPLES};
 use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
@@ -16,11 +16,23 @@ use std::collections::HashMap;
 const LOGICAL_WIDTH: f32 = 800.0;
 const LOGICAL_HEIGHT: f32 = 480.0;
 const LOGICAL_COMPACT_HEIGHT: f32 = 72.0;
+const LOGICAL_FPS_WIDTH: f32 = 120.0;
+const LOGICAL_FPS_HEIGHT: f32 = 60.0;
 const HUD_SCALE: f32 = 1.5;
 
 pub const HUD_WIDTH: u32 = 1200; // 800 * 1.5
 pub const HUD_HEIGHT: u32 = 720; // 480 * 1.5
 pub const HUD_COMPACT_HEIGHT: u32 = 108; // 72 * 1.5
+pub const HUD_FPS_WIDTH: u32 = 180; // 120 * 1.5
+pub const HUD_FPS_HEIGHT: u32 = 90; // 60 * 1.5
+
+pub fn hud_dimensions_for_mode(mode: HudDisplayMode) -> (u32, u32) {
+    match mode {
+        HudDisplayMode::Full => (HUD_WIDTH, HUD_HEIGHT),
+        HudDisplayMode::Compact => (HUD_WIDTH, HUD_COMPACT_HEIGHT),
+        HudDisplayMode::FpsOnly => (HUD_FPS_WIDTH, HUD_FPS_HEIGHT),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Rgba(u8, u8, u8, u8);
@@ -124,7 +136,7 @@ impl FontBank {
 pub struct HudCanvas {
     pub pixels: Vec<u8>, // RGBA8, length = HUD_WIDTH * HUD_HEIGHT * 4
     backdrop: Vec<u8>,
-    backdrop_key: Option<(bool, u8, GraphicsApiKind)>,
+    backdrop_key: Option<(HudDisplayMode, u8, GraphicsApiKind)>,
     fonts: FontBank,
 }
 
@@ -570,9 +582,7 @@ impl HudCanvas {
 
     /// Pre-renders all static chrome (outer panel, cards, borders, dividers, static labels,
     /// ring track, and progress bar tracks) into `self.backdrop` once per mode/opacity change.
-    fn rebuild_backdrop(&mut self, api: GraphicsApiKind, compact: bool, bg_alpha: u8) {
-        self.clear();
-
+    fn rebuild_backdrop(&mut self, api: GraphicsApiKind, mode: HudDisplayMode, bg_alpha: u8) {
         let outer_bg = Rgba(12, 14, 19, bg_alpha);
         let card_bg = Rgba(17, 20, 27, bg_alpha);
         let inner_card_bg = Rgba(21, 25, 34, bg_alpha);
@@ -586,7 +596,21 @@ impl HudCanvas {
             GraphicsApiKind::Unknown => "OXR",
         };
 
-        if compact {
+        if mode == HudDisplayMode::FpsOnly {
+            // Bare transparent backdrop (no card, no border, no "FPS" label)
+            let row_bytes = (HUD_FPS_WIDTH * 4) as usize;
+            let stride = (HUD_WIDTH * 4) as usize;
+            for py in 0..HUD_FPS_HEIGHT as usize {
+                let start = py * stride;
+                self.pixels[start..start + row_bytes].fill(0);
+                self.backdrop[start..start + row_bytes].fill(0);
+            }
+            return;
+        }
+
+        self.clear();
+
+        if mode == HudDisplayMode::Compact {
             self.draw_rounded_card(
                 6.0,
                 4.0,
@@ -833,22 +857,66 @@ impl HudCanvas {
         &mut self,
         snap: &TelemetrySnapshot,
         api: GraphicsApiKind,
-        compact: bool,
+        mode: HudDisplayMode,
         opacity: f32,
     ) {
         let bg_alpha = (opacity.clamp(0.2, 1.0) * 242.0).round() as u8;
-        let key = (compact, bg_alpha, api);
+        let key = (mode, bg_alpha, api);
         if self.backdrop_key != Some(key) {
-            self.rebuild_backdrop(api, compact, bg_alpha);
+            self.rebuild_backdrop(api, mode, bg_alpha);
             self.backdrop_key = Some(key);
         }
 
-        // Fast memcpy of static backdrop (compact mode only touches the top HUD_COMPACT_HEIGHT rows)
-        if compact {
-            let compact_bytes = (HUD_WIDTH * HUD_COMPACT_HEIGHT * 4) as usize;
-            self.pixels[..compact_bytes].copy_from_slice(&self.backdrop[..compact_bytes]);
-        } else {
-            self.pixels.copy_from_slice(&self.backdrop);
+        // Fast memcpy of static backdrop (only copy the active region for the current mode)
+        match mode {
+            HudDisplayMode::FpsOnly => {
+                // Clear only the tiny 180x90 transparent region
+                let row_bytes = (HUD_FPS_WIDTH * 4) as usize;
+                let stride = (HUD_WIDTH * 4) as usize;
+                for py in 0..HUD_FPS_HEIGHT as usize {
+                    let start = py * stride;
+                    self.pixels[start..start + row_bytes].fill(0);
+                }
+                let fps_ratio = if snap.display_hz > 1.0 {
+                    snap.fps / snap.display_hz
+                } else {
+                    1.0
+                };
+                // Green when hitting target framerate, red when below
+                let fps_col = if fps_ratio >= 0.94 {
+                    Rgba(88, 232, 136, 255)
+                } else {
+                    Rgba(242, 88, 82, 255)
+                };
+                let fps_str = format!("{:.0}", snap.fps.round());
+                // Subtle drop shadow for legibility against bright backgrounds (no box/backdrop)
+                self.draw_text_centered(
+                    FontSlot::MonoBold,
+                    LOGICAL_FPS_WIDTH * 0.5 + 1.5,
+                    46.5,
+                    &fps_str,
+                    44.0,
+                    0.0,
+                    Rgba(0, 0, 0, 190),
+                );
+                self.draw_text_centered(
+                    FontSlot::MonoBold,
+                    LOGICAL_FPS_WIDTH * 0.5,
+                    45.0,
+                    &fps_str,
+                    44.0,
+                    0.0,
+                    fps_col,
+                );
+                return;
+            }
+            HudDisplayMode::Compact => {
+                let compact_bytes = (HUD_WIDTH * HUD_COMPACT_HEIGHT * 4) as usize;
+                self.pixels[..compact_bytes].copy_from_slice(&self.backdrop[..compact_bytes]);
+            }
+            HudDisplayMode::Full => {
+                self.pixels.copy_from_slice(&self.backdrop);
+            }
         }
 
         let load_color = |pct: u32| -> Rgba {
@@ -861,7 +929,7 @@ impl HudCanvas {
             }
         };
 
-        if compact {
+        if mode == HudDisplayMode::Compact {
             let fps_ratio = if snap.display_hz > 1.0 {
                 snap.fps / snap.display_hz
             } else {
@@ -1172,7 +1240,7 @@ impl HudCanvas {
         opacity: f32,
     ) -> bool {
         let bg_alpha = (opacity.clamp(0.2, 1.0) * 242.0).round() as u8;
-        if self.backdrop_key != Some((false, bg_alpha, api)) {
+        if self.backdrop_key != Some((HudDisplayMode::Full, bg_alpha, api)) {
             return false;
         }
 
@@ -1209,14 +1277,13 @@ impl HudCanvas {
     }
 
     /// Draws an unmistakable in-headset visual border and status pill when VR Placement Edit Mode is active.
-    pub fn draw_edit_mode_overlay(&mut self, compact: bool, grabbing: bool, edit_hand_name: &str) {
+    pub fn draw_edit_mode_overlay(&mut self, mode: HudDisplayMode, grabbing: bool, edit_hand_name: &str) {
         let accent = if grabbing { COL_CYAN } else { COL_AMBER };
-        let h = if compact {
-            LOGICAL_COMPACT_HEIGHT
-        } else {
-            LOGICAL_HEIGHT
+        let (w, h) = match mode {
+            HudDisplayMode::Full => (LOGICAL_WIDTH, LOGICAL_HEIGHT),
+            HudDisplayMode::Compact => (LOGICAL_WIDTH, LOGICAL_COMPACT_HEIGHT),
+            HudDisplayMode::FpsOnly => (LOGICAL_FPS_WIDTH, LOGICAL_FPS_HEIGHT),
         };
-        let w = LOGICAL_WIDTH;
 
         // Crisp 3.5px glowing frame around the HUD
         self.draw_rounded_card(
@@ -1229,6 +1296,33 @@ impl HudCanvas {
             Some((3.5, accent)),
         );
 
+        if mode == HudDisplayMode::FpsOnly {
+            let short_lbl = if grabbing { "GRAB" } else { "EDIT" };
+            let pill_w = 56.0;
+            let pill_h = 20.0;
+            let pill_x = (w - pill_w) * 0.5;
+            let pill_y = 4.0;
+            self.draw_rounded_card(
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                6.0,
+                Rgba(12, 16, 24, 235),
+                Some((1.5, accent)),
+            );
+            self.draw_text_centered(
+                FontSlot::UiBold,
+                w * 0.5,
+                pill_y + 14.5,
+                short_lbl,
+                11.5,
+                0.6,
+                accent,
+            );
+            return;
+        }
+
         let label = if grabbing {
             format!("GRABBING ({edit_hand_name}) — MOVE & ROTATE, RELEASE TO PLACE")
         } else {
@@ -1239,7 +1333,7 @@ impl HudCanvas {
         let pill_w = (self.fonts.measure_width(FontSlot::UiBold, &label, 14.5, 0.5) + 32.0)
             .min(w - 24.0);
         let pill_x = (w - pill_w) * 0.5;
-        let pill_y = if compact { 6.0 } else { 10.0 };
+        let pill_y = if mode == HudDisplayMode::Compact { 6.0 } else { 10.0 };
 
         self.draw_rounded_card(
             pill_x,
@@ -1321,10 +1415,10 @@ mod tests {
         let mut canvas = HudCanvas::new();
 
         // Warm up backdrop + glyph cache, then benchmark 200 steady-state redraws
-        canvas.render(&snap, GraphicsApiKind::D3D12, false, 0.92);
+        canvas.render(&snap, GraphicsApiKind::D3D12, HudDisplayMode::Full, 0.92);
         let t0 = std::time::Instant::now();
         for _ in 0..200 {
-            canvas.render(&snap, GraphicsApiKind::D3D12, false, 0.92);
+            canvas.render(&snap, GraphicsApiKind::D3D12, HudDisplayMode::Full, 0.92);
         }
         let avg_full_us = t0.elapsed().as_micros() as f64 / 200.0;
         println!(
@@ -1345,10 +1439,10 @@ mod tests {
         );
         std::fs::write(format!("{out_dir}/hud_full.rgba"), &canvas.pixels).unwrap();
 
-        canvas.render(&snap, GraphicsApiKind::D3D12, true, 0.92);
+        canvas.render(&snap, GraphicsApiKind::D3D12, HudDisplayMode::Compact, 0.92);
         let t1 = std::time::Instant::now();
         for _ in 0..200 {
-            canvas.render(&snap, GraphicsApiKind::D3D12, true, 0.92);
+            canvas.render(&snap, GraphicsApiKind::D3D12, HudDisplayMode::Compact, 0.92);
         }
         let avg_compact_us = t1.elapsed().as_micros() as f64 / 200.0;
         println!(

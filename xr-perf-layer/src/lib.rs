@@ -6,6 +6,7 @@
 //! and communicates live settings & telemetry with VR Launcher over shared memory.
 
 mod d3d_upload;
+mod desktop_mirror;
 mod gpu_timer;
 mod hud_render;
 mod hw_sensors;
@@ -14,12 +15,12 @@ mod metrics;
 
 use d3d_upload::{D3D11Uploader, D3D12Uploader, GraphicsUploader};
 use gpu_timer::{D3D11GpuTimer, D3D12GpuTimer, GpuTimer};
-use hud_render::{HudCanvas, HUD_COMPACT_HEIGHT, HUD_HEIGHT, HUD_WIDTH};
+use hud_render::{hud_dimensions_for_mode, HudCanvas, HUD_HEIGHT, HUD_WIDTH};
 use hw_sensors::HardwareSensors;
 use ipc::{
-    GraphicsApiKind, HudAnchor, HudConfigSnapshot, SharedMemHandle, CTRL_FLAG_LEFT_DETECTED,
-    CTRL_FLAG_LEFT_TRACKED, CTRL_FLAG_RIGHT_DETECTED, CTRL_FLAG_RIGHT_TRACKED,
-    EDIT_FLAG_GRABBING, EDIT_FLAG_GRAB_READY,
+    GraphicsApiKind, HudAnchor, HudConfigSnapshot, HudDisplayMode, SharedMemHandle,
+    CTRL_FLAG_LEFT_DETECTED, CTRL_FLAG_LEFT_TRACKED, CTRL_FLAG_RIGHT_DETECTED,
+    CTRL_FLAG_RIGHT_TRACKED, EDIT_FLAG_GRABBING, EDIT_FLAG_GRAB_READY,
 };
 use metrics::FrameMetrics;
 use once_cell::sync::Lazy;
@@ -144,6 +145,7 @@ struct SessionState {
     last_numbers_update: Option<Instant>,
     last_shm_update: Option<Instant>,
     has_uploaded_once: bool,
+    last_fps_only_key: Option<(u32, u8)>,
     last_config: HudConfigSnapshot,
     hotkey_was_down: bool,
     // Motion controller attachment state
@@ -491,7 +493,7 @@ unsafe extern "system" fn hook_get_instance_proc_addr(
 }
 
 unsafe extern "system" fn hook_destroy_instance(instance: xr::Instance) -> xr::Result {
-    let destroy_fn = {
+    let (destroy_fn, instances_empty) = {
         let mut st = STATE.lock();
         let inst_raw = instance.into_raw();
         st.sessions.retain(|_, s| s.instance_raw != inst_raw);
@@ -502,8 +504,14 @@ unsafe extern "system" fn hook_destroy_instance(instance: xr::Instance) -> xr::R
                 shm.mark_inactive();
             }
         }
-        st.instances.remove(&inst_raw).map(|d| d.destroy_instance)
+        let f = st.instances.remove(&inst_raw).map(|d| d.destroy_instance);
+        (f, st.instances.is_empty())
     };
+
+    if instances_empty {
+        desktop_mirror::unregister_session();
+        desktop_mirror::uninstall_dxgi_vtable_hook();
+    }
 
     match destroy_fn {
         Some(f) => f(instance),
@@ -712,6 +720,8 @@ unsafe extern "system" fn hook_create_session(
         GraphicsApiKind::Unknown => HardwareSensors::new_generic(),
     };
 
+    desktop_mirror::register_session(api_kind, device_ptr, queue_ptr);
+
     let mut st = STATE.lock();
     let initial_cfg = st
         .shm
@@ -736,6 +746,7 @@ unsafe extern "system" fn hook_create_session(
             last_numbers_update: None,
             last_shm_update: None,
             has_uploaded_once: false,
+            last_fps_only_key: None,
             last_config: initial_cfg,
             hotkey_was_down: false,
             observed_action_spaces: Vec::new(),
@@ -759,6 +770,7 @@ unsafe extern "system" fn hook_create_session(
 }
 
 unsafe extern "system" fn hook_destroy_session(session: xr::Session) -> xr::Result {
+    desktop_mirror::unregister_session();
     let cleanup = {
         let mut st = STATE.lock();
         let sess_state = st.sessions.remove(&session.into_raw());
@@ -2135,7 +2147,7 @@ unsafe extern "system" fn hook_end_frame(
 
         let edit_visual_changed =
             cfg.edit_mode != sess.last_edit_mode || is_grabbing != sess.last_grabbing;
-        let config_changed = cfg.compact_mode != sess.last_config.compact_mode
+        let config_changed = cfg.display_mode != sess.last_config.display_mode
             || (cfg.opacity - sess.last_config.opacity).abs() > 0.01
             || edit_visual_changed;
         sess.last_config = cfg;
@@ -2144,10 +2156,9 @@ unsafe extern "system" fn hook_end_frame(
         sess.last_config_seq = cfg.config_seq;
 
         let now = Instant::now();
-        let redraw_interval_ms = if cfg.compact_mode {
-            HUD_NUMBERS_INTERVAL_MS
-        } else {
-            HUD_REDRAW_INTERVAL_MS
+        let redraw_interval_ms = match cfg.display_mode {
+            HudDisplayMode::Full => HUD_REDRAW_INTERVAL_MS,
+            HudDisplayMode::Compact | HudDisplayMode::FpsOnly => HUD_NUMBERS_INTERVAL_MS,
         };
         let should_redraw_hud = cfg.enabled
             && sess.swapchain != xr::Swapchain::NULL
@@ -2161,6 +2172,8 @@ unsafe extern "system" fn hook_end_frame(
             .last_shm_update
             .map(|t| now.saturating_duration_since(t).as_millis() >= TELEMETRY_SHM_INTERVAL_MS)
             .unwrap_or(true);
+
+        let mut hud_redrew_this_frame = false;
 
         if should_redraw_hud || should_publish_shm {
             let live_snap = sess.metrics.snapshot(sess.sensors.latest());
@@ -2185,78 +2198,126 @@ unsafe extern "system" fn hook_end_frame(
                 let in_ctrl_edit = cfg.edit_mode
                     && (cfg.anchor == HudAnchor::LeftController
                         || cfg.anchor == HudAnchor::RightController);
-                let should_full_redraw = config_changed
-                    || !sess.has_uploaded_once
-                    || cfg.compact_mode
-                    || in_ctrl_edit
-                    || sess
-                        .last_numbers_update
-                        .map(|t| {
-                            now.saturating_duration_since(t).as_millis() >= HUD_NUMBERS_INTERVAL_MS
-                        })
-                        .unwrap_or(true);
 
-                if let Some(ref mut uploader) = sess.uploader {
-                    let did_graphs_only = if !should_full_redraw {
-                        sess.canvas
-                            .render_graphs_only(&live_snap, sess.api_kind, cfg.opacity)
+                // Ultra-lightweight FPS-only skip: if FPS integer & color bucket haven't changed,
+                // skip both CPU rasterization and GPU upload completely!
+                let fps_only_unchanged = if cfg.display_mode == HudDisplayMode::FpsOnly
+                    && !config_changed
+                    && sess.has_uploaded_once
+                    && !in_ctrl_edit
+                {
+                    let fps_int = live_snap.fps.round().max(0.0) as u32;
+                    let ratio = if live_snap.display_hz > 1.0 {
+                        live_snap.fps / live_snap.display_hz
                     } else {
+                        1.0
+                    };
+                    let bucket = if ratio >= 0.94 { 0u8 } else { 1u8 };
+                    let key = (fps_int, bucket);
+                    if sess.last_fps_only_key == Some(key) {
+                        true
+                    } else {
+                        sess.last_fps_only_key = Some(key);
                         false
-                    };
-
-                    if !did_graphs_only {
-                        sess.last_numbers_update = Some(now);
-                        sess.canvas.render(
-                            &live_snap,
-                            sess.api_kind,
-                            cfg.compact_mode,
-                            cfg.opacity,
-                        );
-                        if in_ctrl_edit {
-                            sess.canvas.draw_edit_mode_overlay(
-                                cfg.compact_mode,
-                                is_grabbing,
-                                edit_hand_label,
-                            );
-                        }
                     }
+                } else {
+                    if cfg.display_mode != HudDisplayMode::FpsOnly || config_changed || in_ctrl_edit {
+                        sess.last_fps_only_key = None;
+                    }
+                    false
+                };
 
-                    let acq_info = xr::SwapchainImageAcquireInfo {
-                        ty: xr::SwapchainImageAcquireInfo::TYPE,
-                        next: ptr::null(),
-                    };
-                    let mut img_idx: u32 = 0;
-                    if (dispatch.acquire_swapchain_image)(sess.swapchain, &acq_info, &mut img_idx)
-                        == xr::Result::SUCCESS
-                    {
-                        let wait_info = xr::SwapchainImageWaitInfo {
-                            ty: xr::SwapchainImageWaitInfo::TYPE,
-                            next: ptr::null(),
-                            timeout: xr::Duration::INFINITE,
+                if !fps_only_unchanged {
+                    let should_full_redraw = config_changed
+                        || !sess.has_uploaded_once
+                        || cfg.display_mode != HudDisplayMode::Full
+                        || in_ctrl_edit
+                        || sess
+                            .last_numbers_update
+                            .map(|t| {
+                                now.saturating_duration_since(t).as_millis()
+                                    >= HUD_NUMBERS_INTERVAL_MS
+                            })
+                            .unwrap_or(true);
+
+                    if let Some(ref mut uploader) = sess.uploader {
+                        let did_graphs_only = if !should_full_redraw {
+                            sess.canvas
+                                .render_graphs_only(&live_snap, sess.api_kind, cfg.opacity)
+                        } else {
+                            false
                         };
-                        if (dispatch.wait_swapchain_image)(sess.swapchain, &wait_info)
-                            == xr::Result::SUCCESS
-                        {
-                            let ok = match uploader {
-                                GraphicsUploader::D3D11(u) => {
-                                    u.upload(img_idx as usize, &sess.canvas.pixels)
-                                }
-                                GraphicsUploader::D3D12(u) => {
-                                    u.upload(img_idx as usize, &sess.canvas.pixels)
-                                }
-                            };
-                            if ok {
-                                sess.has_uploaded_once = true;
+
+                        if !did_graphs_only {
+                            sess.last_numbers_update = Some(now);
+                            sess.canvas.render(
+                                &live_snap,
+                                sess.api_kind,
+                                cfg.display_mode,
+                                cfg.opacity,
+                            );
+                            if in_ctrl_edit {
+                                sess.canvas.draw_edit_mode_overlay(
+                                    cfg.display_mode,
+                                    is_grabbing,
+                                    edit_hand_label,
+                                );
                             }
                         }
-                        let rel_info = xr::SwapchainImageReleaseInfo {
-                            ty: xr::SwapchainImageReleaseInfo::TYPE,
+
+                        let (vis_w, vis_h) = hud_dimensions_for_mode(cfg.display_mode);
+                        let acq_info = xr::SwapchainImageAcquireInfo {
+                            ty: xr::SwapchainImageAcquireInfo::TYPE,
                             next: ptr::null(),
                         };
-                        let _ = (dispatch.release_swapchain_image)(sess.swapchain, &rel_info);
+                        let mut img_idx: u32 = 0;
+                        if (dispatch.acquire_swapchain_image)(
+                            sess.swapchain,
+                            &acq_info,
+                            &mut img_idx,
+                        ) == xr::Result::SUCCESS
+                        {
+                            let wait_info = xr::SwapchainImageWaitInfo {
+                                ty: xr::SwapchainImageWaitInfo::TYPE,
+                                next: ptr::null(),
+                                timeout: xr::Duration::INFINITE,
+                            };
+                            if (dispatch.wait_swapchain_image)(sess.swapchain, &wait_info)
+                                == xr::Result::SUCCESS
+                            {
+                                let ok = match uploader {
+                                    GraphicsUploader::D3D11(u) => u.upload(
+                                        img_idx as usize,
+                                        &sess.canvas.pixels,
+                                        vis_w,
+                                        vis_h,
+                                    ),
+                                    GraphicsUploader::D3D12(u) => u.upload(
+                                        img_idx as usize,
+                                        &sess.canvas.pixels,
+                                        vis_w,
+                                        vis_h,
+                                    ),
+                                };
+                                if ok {
+                                    sess.has_uploaded_once = true;
+                                    hud_redrew_this_frame = true;
+                                }
+                            }
+                            let rel_info = xr::SwapchainImageReleaseInfo {
+                                ty: xr::SwapchainImageReleaseInfo::TYPE,
+                                next: ptr::null(),
+                            };
+                            let _ = (dispatch.release_swapchain_image)(sess.swapchain, &rel_info);
+                        }
                     }
                 }
             }
+        }
+
+        // Composite onto desktop mirror / recording swapchain if enabled
+        if sess.has_uploaded_once {
+            desktop_mirror::on_end_frame(&cfg, &sess.canvas.pixels, hud_redrew_this_frame);
         }
 
         // Build quad composition layer if enabled and we have a valid uploaded image
@@ -2267,17 +2328,16 @@ unsafe extern "system" fn hook_end_frame(
             && (*frame_end_info).layer_count > 0
             && !(*frame_end_info).layers.is_null()
         {
-            let vis_h = if cfg.compact_mode {
-                HUD_COMPACT_HEIGHT
-            } else {
-                HUD_HEIGHT
-            };
-            let quad_aspect = vis_h as f32 / HUD_WIDTH as f32;
+            let (vis_w, vis_h) = hud_dimensions_for_mode(cfg.display_mode);
+            let quad_aspect = vis_h as f32 / vis_w as f32;
 
             let build_head_quad = || {
                 let ox = cfg.head_offset_x_m;
                 let oy = cfg.head_offset_y_m;
-                let base_width_m = 0.28 * cfg.scale;
+                let base_width_m = match cfg.display_mode {
+                    HudDisplayMode::FpsOnly => 0.072 * cfg.scale,
+                    HudDisplayMode::Full | HudDisplayMode::Compact => 0.28 * cfg.scale,
+                };
                 let base_height_m = base_width_m * quad_aspect;
                 xr::CompositionLayerQuad {
                     ty: xr::CompositionLayerQuad::TYPE,
@@ -2290,7 +2350,7 @@ unsafe extern "system" fn hook_end_frame(
                         image_rect: xr::Rect2Di {
                             offset: xr::Offset2Di { x: 0, y: 0 },
                             extent: xr::Extent2Di {
-                                width: HUD_WIDTH as i32,
+                                width: vis_w as i32,
                                 height: vis_h as i32,
                             },
                         },
@@ -2312,8 +2372,11 @@ unsafe extern "system" fn hook_end_frame(
             };
 
             let build_ctrl_quad = |ctrl_pose: xr::Posef| {
-                // Controller-attached HUD uses smartwatch/forearm scale (~12 cm wide at 100%)
-                let base_width_m = 0.12 * cfg.scale;
+                // Controller-attached HUD uses smartwatch/forearm scale (~12 cm wide at 100%, ~6.5 cm for FPS-only)
+                let base_width_m = match cfg.display_mode {
+                    HudDisplayMode::FpsOnly => 0.048 * cfg.scale,
+                    HudDisplayMode::Full | HudDisplayMode::Compact => 0.12 * cfg.scale,
+                };
                 let base_height_m = base_width_m * quad_aspect;
 
                 let (ox_m, oy_m, oz_m, pitch_deg, yaw_deg, roll_deg) =
@@ -2386,7 +2449,7 @@ unsafe extern "system" fn hook_end_frame(
                         image_rect: xr::Rect2Di {
                             offset: xr::Offset2Di { x: 0, y: 0 },
                             extent: xr::Extent2Di {
-                                width: HUD_WIDTH as i32,
+                                width: vis_w as i32,
                                 height: vis_h as i32,
                             },
                         },

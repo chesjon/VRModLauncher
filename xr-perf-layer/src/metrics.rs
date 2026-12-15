@@ -246,17 +246,32 @@ impl FrameMetrics {
         let cpu_app_ms = (frame_ms - wait_ms).max(thread_cpu_ms).clamp(0.1, frame_ms);
         let cpu_render_ms = thread_cpu_ms.max(submit_ms).clamp(0.0, cpu_app_ms);
 
-        // 5. GPU frametime: prefer true per-frame D3D11/D3D12 hardware GPU timestamp queries;
-        //    fall back to NVML utilization * frame interval only until/unless queries are unavailable.
+        // 5. GPU frametime: prefer true per-frame D3D11/D3D12 hardware GPU timestamp queries
+        //    when they bracket the actual 3D scene render. In UEVR (especially DX12), the engine
+        //    renders the scene *before* xrBeginFrame and xrBeginFrame..xrEndFrame only wraps the
+        //    ~0.2 ms swapchain copy; detect that case and use NVML GPU utilization * frame_ms.
         if let Some(measured) = hw_gpu_ms {
             self.last_hw_gpu_ms = Some(measured);
         }
+        let nvml_gpu_ms = hw
+            .gpu_load_pct
+            .map(|load_pct| (frame_ms * (load_pct as f32 / 100.0)).clamp(0.1, frame_ms));
+
         let gpu_ms = match hw_gpu_ms.or(self.last_hw_gpu_ms) {
-            Some(measured) => measured.clamp(0.05, 250.0),
-            None => match hw.gpu_load_pct {
-                Some(load_pct) => (frame_ms * (load_pct as f32 / 100.0)).clamp(0.1, frame_ms),
-                None => cpu_app_ms,
-            },
+            Some(measured) => {
+                let is_blit_only = match (nvml_gpu_ms, hw.gpu_load_pct) {
+                    (Some(nvml_ms), Some(load_pct)) => {
+                        load_pct >= 15 && measured < (nvml_ms * 0.35).min(1.5)
+                    }
+                    _ => measured < 0.6 && cpu_app_ms > 2.5,
+                };
+                if is_blit_only {
+                    nvml_gpu_ms.unwrap_or(cpu_app_ms)
+                } else {
+                    measured.clamp(0.05, 250.0)
+                }
+            }
+            None => nvml_gpu_ms.unwrap_or(cpu_app_ms),
         };
 
         // 6. Missed / reprojected frame detection (> 1.25x display period)

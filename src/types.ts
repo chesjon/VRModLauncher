@@ -31,6 +31,14 @@ export interface UserGameSettings {
 
 export type HudAnchor = "head" | "left-controller" | "right-controller";
 
+export type HudDisplayMode = "full" | "compact" | "fps-only";
+
+export type RecordingCorner =
+  | "top-left"
+  | "top-right"
+  | "bottom-left"
+  | "bottom-right";
+
 export type HudPosition =
   | "top-left"
   | "top-center"
@@ -46,8 +54,11 @@ export interface PerfMonitorSettings {
   headOffsetXMm: number;
   headOffsetYMm: number;
   compactMode: boolean;
+  displayMode: HudDisplayMode;
   scalePct: number;
   opacityPct: number;
+  showInRecordings: boolean;
+  recordingCorner: RecordingCorner;
   ctrlOffsetXMm: number;
   ctrlOffsetYMm: number;
   ctrlOffsetZMm: number;

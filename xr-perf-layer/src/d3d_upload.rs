@@ -9,7 +9,9 @@ use crate::hud_render::{HUD_HEIGHT, HUD_WIDTH};
 use std::ffi::c_void;
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
+};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource, D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -77,15 +79,31 @@ impl D3D11Uploader {
         })
     }
 
-    pub fn upload(&mut self, image_index: usize, rgba_pixels: &[u8]) -> bool {
+    pub fn upload(
+        &mut self,
+        image_index: usize,
+        rgba_pixels: &[u8],
+        upload_w: u32,
+        upload_h: u32,
+    ) -> bool {
         let Some(tex) = self.images.get(image_index) else {
             return false;
+        };
+        let w = upload_w.clamp(1, HUD_WIDTH);
+        let h = upload_h.clamp(1, HUD_HEIGHT);
+        let dst_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
         };
         unsafe {
             self.context.UpdateSubresource(
                 tex,
                 0,
-                None,
+                Some(&dst_box),
                 rgba_pixels.as_ptr() as *const c_void,
                 HUD_WIDTH * 4,
                 HUD_WIDTH * HUD_HEIGHT * 4,
@@ -210,15 +228,23 @@ impl D3D12Uploader {
         })
     }
 
-    pub fn upload(&mut self, image_index: usize, rgba_pixels: &[u8]) -> bool {
+    pub fn upload(
+        &mut self,
+        image_index: usize,
+        rgba_pixels: &[u8],
+        upload_w: u32,
+        upload_h: u32,
+    ) -> bool {
         let Some(dst_tex) = self.images.get(image_index) else {
             return false;
         };
+        let w = upload_w.clamp(1, HUD_WIDTH);
+        let h = upload_h.clamp(1, HUD_HEIGHT);
+        let row_pitch = ((w * 4) + 255) & !255;
 
         unsafe {
-            // Wait ONLY for the *previous* upload (from ~200ms ago) before reusing the
-            // upload buffer and command allocator. Because it was submitted ~200ms earlier,
-            // GetCompletedValue() is already >= fence_value so this is a zero-stall check.
+            // Wait ONLY for the *previous* upload before reusing the
+            // upload buffer and command allocator.
             if self.fence_value > 0 && self.fence.GetCompletedValue() < self.fence_value {
                 if self
                     .fence
@@ -229,13 +255,14 @@ impl D3D12Uploader {
                 }
             }
 
-            // Copy RGBA rows into 256-byte-aligned upload buffer
-            let src_pitch = (HUD_WIDTH * 4) as usize;
-            let dst_pitch = D3D12_ROW_PITCH as usize;
-            for row in 0..HUD_HEIGHT as usize {
-                let src = rgba_pixels.as_ptr().add(row * src_pitch);
+            // Copy only the active RGBA sub-rectangle into 256-byte-aligned upload buffer
+            let src_stride = (HUD_WIDTH * 4) as usize;
+            let copy_bytes = (w * 4) as usize;
+            let dst_pitch = row_pitch as usize;
+            for row in 0..h as usize {
+                let src = rgba_pixels.as_ptr().add(row * src_stride);
                 let dst = self.mapped_ptr.add(row * dst_pitch);
-                std::ptr::copy_nonoverlapping(src, dst, src_pitch);
+                std::ptr::copy_nonoverlapping(src, dst, copy_bytes);
             }
 
             if self.allocator.Reset().is_err() {
@@ -276,10 +303,10 @@ impl D3D12Uploader {
                         Offset: 0,
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                             Format: self.format,
-                            Width: HUD_WIDTH,
-                            Height: HUD_HEIGHT,
+                            Width: w,
+                            Height: h,
                             Depth: 1,
-                            RowPitch: D3D12_ROW_PITCH,
+                            RowPitch: row_pitch,
                         },
                     },
                 },
