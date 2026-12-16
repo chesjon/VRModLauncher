@@ -48,6 +48,7 @@ export type HudPosition =
   | "bottom-right";
 
 export interface PerfMonitorSettings {
+  layerEnabled: boolean;
   enabled: boolean;
   anchor: HudAnchor;
   position: HudPosition;

@@ -51,6 +51,9 @@ pub struct UserGameSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerfMonitorSettings {
+    /// Whether the OpenXR API layer stays registered in HKCU so the HUD can be toggled live mid-game.
+    #[serde(default = "default_layer_enabled")]
+    pub layer_enabled: bool,
     #[serde(default)]
     pub enabled: bool,
     /// "head" | "left-controller" | "right-controller"
@@ -97,6 +100,10 @@ pub struct PerfMonitorSettings {
     /// Automatically rotate HUD at controller offset to always face the headset
     #[serde(default)]
     pub ctrl_face_head: bool,
+}
+
+fn default_layer_enabled() -> bool {
+    true
 }
 
 fn default_hud_anchor() -> String {
@@ -158,6 +165,7 @@ fn default_ctrl_rot_pitch_deg() -> i32 {
 impl Default for PerfMonitorSettings {
     fn default() -> Self {
         Self {
+            layer_enabled: default_layer_enabled(),
             enabled: false,
             anchor: default_hud_anchor(),
             position: default_hud_position(),

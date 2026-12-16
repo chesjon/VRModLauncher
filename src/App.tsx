@@ -392,6 +392,7 @@ export default function App() {
     async (patch: Partial<PerfMonitorSettings>) => {
       const current: PerfMonitorSettings = perfStatus?.settings ??
         appSettings?.perfMonitor ?? {
+          layerEnabled: true,
           enabled: false,
           anchor: "head",
           position: "top-left",
@@ -411,18 +412,29 @@ export default function App() {
           ctrlRotRollDeg: 0,
           ctrlFaceHead: false,
         };
-      const next: PerfMonitorSettings = { ...current, ...patch };
+      const next: PerfMonitorSettings = {
+        ...current,
+        ...patch,
+        ...(patch.enabled === true ? { layerEnabled: true } : {}),
+        ...(patch.layerEnabled === false ? { enabled: false } : {}),
+      };
       setBusyPerfToggle(true);
       try {
         const updated = await invoke<PerfMonitorStatus>("update_perf_monitor_settings", {
           perfSettings: next,
         });
         setPerfStatus(updated);
-        if (patch.enabled !== undefined) {
+        if (patch.layerEnabled !== undefined) {
+          addLog(
+            patch.layerEnabled
+              ? "OpenXR Performance Layer registered in HKCU implicit layers."
+              : "OpenXR Performance Layer unregistered from HKCU implicit layers (takes effect on next game launch)."
+          );
+        } else if (patch.enabled !== undefined) {
           addLog(
             patch.enabled
-              ? "OpenXR Performance HUD enabled (registered in HKCU OpenXR implicit layers)."
-              : "OpenXR Performance HUD disabled."
+              ? "OpenXR Performance HUD shown."
+              : "OpenXR Performance HUD hidden (OpenXR layer remains in standby for live toggle)."
           );
         }
       } catch (e) {
@@ -1110,7 +1122,11 @@ export default function App() {
                 onClick={() => updatePerfSettings({ enabled: !hudOn })}
                 title={
                   hudOn
-                    ? "OpenXR Performance HUD is ON — click to toggle off (or press Ctrl+F11 in-game)"
+                    ? !live && uevrConn.connected
+                      ? "OpenXR Performance HUD is ON, but the layer wasn't loaded when this game booted — restart the game (OpenXR) to show it"
+                      : "OpenXR Performance HUD is ON — click to hide (or press Ctrl+F11 in-game)"
+                    : live
+                    ? "OpenXR Performance HUD is hidden (layer in standby) — click to show live in headset"
                     : "OpenXR Performance HUD is OFF — click to enable in-headset FPS/frametime HUD"
                 }
               >
@@ -2063,22 +2079,27 @@ export default function App() {
                   OpenXR Performance Monitor HUD
                 </h2>
                 <div className="row" style={{ gap: 8 }}>
-                  {perfStatus?.telemetry.active ? (
+                  {perfStatus?.telemetry.active && perfStatus?.settings.enabled ? (
                     <span className="badge badge-green">
                       <span className="status-dot green" />
                       Live • {perfStatus.telemetry.fps.toFixed(1)} FPS ({perfStatus.telemetry.graphicsApi})
                     </span>
+                  ) : perfStatus?.telemetry.active ? (
+                    <span className="badge badge-teal">
+                      <span className="status-dot green" />
+                      Standby • Layer Loaded ({perfStatus.telemetry.graphicsApi})
+                    </span>
                   ) : perfStatus?.layerEnabledInRegistry ? (
-                    <span className="badge badge-teal">OpenXR Layer Active</span>
+                    <span className="badge badge-teal">OpenXR Layer Ready</span>
                   ) : (
-                    <span className="badge badge-neutral">Disabled</span>
+                    <span className="badge badge-neutral">Layer Unregistered</span>
                   )}
                 </div>
               </div>
 
               <div className="setting-row">
                 <div>
-                  <span className="setting-label">Enable In-Headset Performance HUD</span>
+                  <span className="setting-label">Show In-Headset Performance HUD</span>
                   <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
                     Native Rust OpenXR API layer (DX11 &amp; DX12). Works in any OpenXR runtime
                     (SteamVR, Meta, Virtual Desktop VDXR, WMR). Press{" "}
@@ -2086,11 +2107,46 @@ export default function App() {
                   </div>
                 </div>
                 <PillToggle
-                  label="Enable OpenXR Performance HUD"
+                  label="Show In-Headset Performance HUD"
                   checked={perfStatus?.settings.enabled ?? false}
                   onChange={(next) => updatePerfSettings({ enabled: next })}
                 />
               </div>
+
+              <div className="setting-row" style={{ marginTop: 4 }}>
+                <div>
+                  <span className="setting-label">Keep OpenXR Layer Loaded (Standby)</span>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                    Keeps the layer registered in standby (~0% overhead while hidden) so you can
+                    toggle the HUD on mid-game even if you booted with it off. Turn off to
+                    completely unregister from OpenXR.
+                  </div>
+                </div>
+                <PillToggle
+                  label="Keep OpenXR Layer Loaded"
+                  checked={perfStatus?.settings.layerEnabled ?? true}
+                  onChange={(next) => updatePerfSettings({ layerEnabled: next })}
+                />
+              </div>
+
+              {perfStatus?.settings.enabled &&
+                uevrConn.connected &&
+                !perfStatus?.telemetry.active && (
+                  <div
+                    className="subpanel"
+                    style={{
+                      marginTop: 8,
+                      borderColor: "rgba(245, 158, 11, 0.45)",
+                      background: "rgba(245, 158, 11, 0.08)",
+                      fontSize: 12,
+                      color: "#fbbf24",
+                    }}
+                  >
+                    <strong>Restart game to show HUD:</strong> The OpenXR layer was not loaded
+                    when this game booted (or the game is running in OpenVR mode). Restart the game
+                    in OpenXR mode to activate it.
+                  </div>
+                )}
 
               <div className="divider" />
 
@@ -2564,7 +2620,7 @@ export default function App() {
                 );
               })()}
 
-              {perfStatus?.telemetry.active && (
+              {perfStatus?.telemetry.active && perfStatus?.settings.enabled && (
                 <div className="subpanel" style={{ marginTop: 8, gap: 8 }}>
                   <div
                     className="row"

@@ -661,10 +661,11 @@ mod win {
     }
 }
 
-/// Applies `PerfMonitorSettings`: deploys files when enabled (or if already deployed),
-/// updates HKCU OpenXR implicit layer registry entry, and pushes live config to shared memory.
+/// Applies `PerfMonitorSettings`: deploys files and keeps the HKCU OpenXR implicit layer
+/// registered whenever `layer_enabled` (or `enabled`) is true, and pushes live HUD visibility
+/// and config to shared memory.
 pub fn apply_perf_monitor_settings(cfg: &PerfMonitorSettings) -> Result<PerfMonitorStatus, String> {
-    if cfg.enabled {
+    if cfg.layer_enabled || cfg.enabled {
         let p = ensure_layer_files_deployed()?;
         win::set_registry_layer_enabled(&p, true)?;
     } else {

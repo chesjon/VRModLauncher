@@ -285,8 +285,11 @@ fn set_perf_monitor_edit_mode(enabled: bool) -> Result<PerfMonitorStatus, String
 
 #[tauri::command]
 fn update_perf_monitor_settings(
-    perf_settings: PerfMonitorSettings,
+    mut perf_settings: PerfMonitorSettings,
 ) -> Result<PerfMonitorStatus, String> {
+    if perf_settings.enabled {
+        perf_settings.layer_enabled = true;
+    }
     let mut settings = load_settings();
     settings.perf_monitor = perf_settings.clone();
     save_settings(&settings)?;

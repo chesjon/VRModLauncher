@@ -728,6 +728,7 @@ unsafe extern "system" fn hook_create_session(
         .as_ref()
         .map(|s| s.read_config())
         .unwrap_or_default();
+    sensors.set_active(initial_cfg.enabled);
 
     st.sessions.insert(
         sess.into_raw(),
@@ -1845,7 +1846,9 @@ unsafe extern "system" fn hook_wait_frame(
         let Some(sess) = st.sessions.get_mut(&session.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        sess.metrics.on_wait_frame_start();
+        if sess.last_config.enabled {
+            sess.metrics.on_wait_frame_start();
+        }
         let inst_raw = sess.instance_raw;
         st.instances.get(&inst_raw).map(|d| d.wait_frame)
     };
@@ -1859,7 +1862,9 @@ unsafe extern "system" fn hook_wait_frame(
         let period = (*frame_state).predicted_display_period.as_nanos();
         let mut st = STATE.lock();
         if let Some(sess) = st.sessions.get_mut(&session.into_raw()) {
-            sess.metrics.on_wait_frame_end(period);
+            if sess.last_config.enabled {
+                sess.metrics.on_wait_frame_end(period);
+            }
         }
     }
     res
@@ -1874,9 +1879,11 @@ unsafe extern "system" fn hook_begin_frame(
         let Some(sess) = st.sessions.get_mut(&session.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        sess.metrics.on_begin_frame();
-        if let Some(ref mut timer) = sess.gpu_timer {
-            timer.begin_frame();
+        if sess.last_config.enabled {
+            sess.metrics.on_begin_frame();
+            if let Some(ref mut timer) = sess.gpu_timer {
+                timer.begin_frame();
+            }
         }
         let inst_raw = sess.instance_raw;
         st.instances.get(&inst_raw).map(|d| d.begin_frame)
@@ -1897,7 +1904,7 @@ unsafe extern "system" fn hook_end_frame(
     }
 
     // Grab dispatch functions and update metrics + HUD texture if due
-    let (end_fn, quad_layer_opt) = {
+    let (end_fn, quad_layer_opt) = 'locked: {
         let mut st = STATE.lock();
         let GlobalState {
             ref instances,
@@ -1918,6 +1925,63 @@ unsafe extern "system" fn hook_end_frame(
         let Some(dispatch) = instances.get(&sess.instance_raw) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
+
+        // Check in-game hotkey: Ctrl + F11 toggles HUD visibility on the fly
+        let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+        let f11_down = (GetAsyncKeyState(VK_F11.0 as i32) as u16 & 0x8000) != 0;
+        let combo_down = ctrl_down && f11_down;
+        if combo_down && !sess.hotkey_was_down {
+            let next_enabled = !sess.last_config.enabled;
+            sess.last_config.enabled = next_enabled;
+            if let Some(ref shm_handle) = shm {
+                shm_handle.set_enabled(next_enabled);
+            }
+        }
+        sess.hotkey_was_down = combo_down;
+
+        // Read live config from shared memory
+        let cfg = shm
+            .as_ref()
+            .map(|s| s.read_config())
+            .unwrap_or(sess.last_config);
+
+        let was_enabled = sess.last_config.enabled;
+        sess.sensors.set_active(cfg.enabled);
+
+        // Fast standby path when HUD is hidden: zero GPU queries, zero pose queries,
+        // zero HUD rendering, and zero composition layer submission.
+        if !cfg.enabled {
+            // If toggled off mid-frame after hook_begin_frame started a GPU timer slot, close it cleanly.
+            if was_enabled {
+                if let Some(ref mut timer) = sess.gpu_timer {
+                    let _ = timer.end_frame();
+                }
+            }
+            sess.edit_override = None;
+            sess.edit_grab_rel_pose = None;
+            sess.edit_grab_armed = false;
+            sess.last_edit_mode = false;
+            sess.last_grabbing = false;
+            sess.last_config = cfg;
+            sess.last_config_seq = cfg.config_seq;
+
+            if sess.has_uploaded_once {
+                desktop_mirror::on_end_frame(&cfg, &sess.canvas.pixels, false);
+            }
+
+            let now = Instant::now();
+            let should_publish_shm = sess
+                .last_shm_update
+                .map(|t| now.saturating_duration_since(t).as_millis() >= TELEMETRY_SHM_INTERVAL_MS)
+                .unwrap_or(true);
+            if should_publish_shm {
+                sess.last_shm_update = Some(now);
+                if let Some(ref shm_handle) = shm {
+                    shm_handle.write_standby_heartbeat(std::process::id(), sess.api_kind);
+                }
+            }
+            break 'locked (dispatch.end_frame, None);
+        }
 
         // Lazily resolve / upgrade layer-owned left & right controller action spaces
         if sess.ctrl_spaces_dirty {
@@ -1967,25 +2031,6 @@ unsafe extern "system" fn hook_end_frame(
         let hw_gpu_ms = sess.gpu_timer.as_mut().and_then(|t| t.end_frame());
         let hw = sess.sensors.latest();
         sess.metrics.on_end_frame(hw, hw_gpu_ms);
-
-        // Check in-game hotkey: Ctrl + F11 toggles HUD visibility on the fly
-        let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-        let f11_down = (GetAsyncKeyState(VK_F11.0 as i32) as u16 & 0x8000) != 0;
-        let combo_down = ctrl_down && f11_down;
-        if combo_down && !sess.hotkey_was_down {
-            let next_enabled = !sess.last_config.enabled;
-            sess.last_config.enabled = next_enabled;
-            if let Some(ref shm_handle) = shm {
-                shm_handle.set_enabled(next_enabled);
-            }
-        }
-        sess.hotkey_was_down = combo_down;
-
-        // Read live config from shared memory
-        let cfg = shm
-            .as_ref()
-            .map(|s| s.read_config())
-            .unwrap_or(sess.last_config);
 
         // --- In-Headset 6DOF VR Placement Edit Mode ---
         let mut is_grabbing = false;

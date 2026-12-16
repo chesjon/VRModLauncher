@@ -221,7 +221,7 @@ pub struct HudConfigSnapshot {
 impl Default for HudConfigSnapshot {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             anchor: HudAnchor::Head,
             position: HudPosition::TopLeft,
             head_offset_x_m: -0.28,
@@ -277,7 +277,7 @@ impl SharedMemHandle {
             if (*ptr).magic != SHM_MAGIC || (*ptr).version != SHM_VERSION {
                 (*ptr).magic = SHM_MAGIC;
                 (*ptr).version = SHM_VERSION;
-                (*ptr).enabled.store(1, Ordering::Relaxed);
+                (*ptr).enabled.store(0, Ordering::Relaxed);
                 (*ptr).anchor.store(HudAnchor::Head as u32, Ordering::Relaxed);
                 (*ptr)
                     .position
@@ -468,6 +468,15 @@ impl SharedMemHandle {
             .store(snap.hw.cpu_load_pct, Ordering::Relaxed);
         s.max_core_load_pct
             .store(snap.hw.max_core_load_pct, Ordering::Relaxed);
+        s.heartbeat.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn write_standby_heartbeat(&self, pid: u32, api: GraphicsApiKind) {
+        let s = self.inner();
+        s.active.store(1, Ordering::Relaxed);
+        s.pid.store(pid, Ordering::Relaxed);
+        s.graphics_api.store(api as u32, Ordering::Relaxed);
+        s.edit_state_flags.store(0, Ordering::Relaxed);
         s.heartbeat.fetch_add(1, Ordering::Release);
     }
 

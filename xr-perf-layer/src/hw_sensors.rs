@@ -297,6 +297,7 @@ unsafe impl Send for SendAdapter {}
 
 pub struct HardwareSensors {
     latest: Arc<Mutex<HardwareTelemetry>>,
+    active_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -320,19 +321,32 @@ impl HardwareSensors {
 
     fn new_with_adapter(dxgi_adapter: Option<IDXGIAdapter3>) -> Self {
         let latest = Arc::new(Mutex::new(HardwareTelemetry::default()));
+        let active_flag = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let latest_bg = Arc::clone(&latest);
+        let active_bg = Arc::clone(&active_flag);
         let stop_bg = Arc::clone(&stop_flag);
         let adapter_wrap = SendAdapter(dxgi_adapter);
 
         let worker = thread::Builder::new()
             .name("xr-perf-sensors".to_string())
             .spawn(move || {
-                let nvml = unsafe { NvmlHandle::load() };
+                let mut nvml: Option<NvmlHandle> = None;
+                let mut nvml_initialized = false;
                 let mut cpu = CpuCoreTracker::new();
                 let adapter_holder = adapter_wrap;
 
                 while !stop_bg.load(Ordering::Relaxed) {
+                    if !active_bg.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+
+                    if !nvml_initialized {
+                        nvml = unsafe { NvmlHandle::load() };
+                        nvml_initialized = true;
+                    }
+
                     let (cpu_load, max_core) = cpu.poll();
                     let mut next = HardwareTelemetry {
                         cpu_load_pct: cpu_load,
@@ -388,9 +402,15 @@ impl HardwareSensors {
 
         Self {
             latest,
+            active_flag,
             stop_flag,
             worker,
         }
+    }
+
+    /// Enable or pause background hardware sensor polling (paused when HUD is hidden in standby).
+    pub fn set_active(&self, active: bool) {
+        self.active_flag.store(active, Ordering::Relaxed);
     }
 
     /// Lock-free-fast read of the latest background-polled hardware telemetry (~50 ns).
