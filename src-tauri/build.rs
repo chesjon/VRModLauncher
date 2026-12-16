@@ -2,6 +2,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=icons/icon.png");
+    println!("cargo:rerun-if-changed=tauri.conf.json");
     println!("cargo:rerun-if-changed=../xr-perf-layer/Cargo.toml");
     println!("cargo:rerun-if-changed=../xr-perf-layer/src/lib.rs");
     println!("cargo:rerun-if-changed=../xr-perf-layer/src/ipc.rs");

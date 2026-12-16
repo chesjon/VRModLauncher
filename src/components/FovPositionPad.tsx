@@ -49,6 +49,7 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
   const latestPosRef = useRef<{ x: number; y: number }>({ x: offsetXMm, y: offsetYMm });
 
   const [dragging, setDragging] = useState(false);
+  const [altHeld, setAltHeld] = useState(false);
   const [pos, setPos] = useState<{ x: number; y: number }>({
     x: offsetXMm,
     y: offsetYMm,
@@ -125,8 +126,8 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
     if (!el) return null;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const nx = (clientX - rect.left) / rect.width; // 0..1 (left..right)
-    const ny = (clientY - rect.top) / rect.height; // 0..1 (top..bottom)
+    const nx = (clientX - rect.left) / rect.width;
+    const ny = (clientY - rect.top) / rect.height;
     const xMm = (nx * 2 - 1) * FOV_HALF_X_MM;
     const yMm = (1 - ny * 2) * FOV_HALF_Y_MM;
     return { xMm, yMm };
@@ -138,6 +139,8 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
       if (!raw) return;
       let nextX = raw.xMm - grabOffsetRef.current.dxMm;
       let nextY = raw.yMm - grabOffsetRef.current.dyMm;
+
+      setAltHeld(altKey);
 
       if (!altKey) {
         if (Math.abs(nextX) <= SNAP_THRESHOLD_MM) nextX = 0;
@@ -159,7 +162,6 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
     const raw = clientToFovMm(e.clientX, e.clientY);
     if (!raw) return;
 
-    // Check if pointer started inside the HUD box; if so preserve grab offset so it doesn't jump
     const hitHalfW = Math.max(hudWmm / 2, 70);
     const hitHalfH = Math.max(hudHmm / 2, 48);
     const insideHud =
@@ -177,6 +179,7 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
 
     draggingRef.current = true;
     setDragging(true);
+    setAltHeld(e.altKey);
     e.currentTarget.setPointerCapture(e.pointerId);
 
     if (!insideHud) {
@@ -194,6 +197,7 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
     if (!draggingRef.current) return;
     draggingRef.current = false;
     setDragging(false);
+    setAltHeld(false);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -204,137 +208,122 @@ export const FovPositionPad: React.FC<FovPositionPadProps> = ({
   const degY = mmToDeg(clampedY);
   const hLabel =
     Math.abs(degX) < 0.4
-      ? "0° Center"
-      : `${Math.abs(degX).toFixed(0)}° ${degX < 0 ? "Left" : "Right"}`;
+      ? "0° CENTER"
+      : `${Math.abs(degX).toFixed(0)}° ${degX < 0 ? "LEFT" : "RIGHT"}`;
   const vLabel =
     Math.abs(degY) < 0.4
-      ? "0° Level"
-      : `${Math.abs(degY).toFixed(0)}° ${degY > 0 ? "Up" : "Down"}`;
+      ? "0° LEVEL"
+      : `${degY > 0 ? "+" : "-"}${Math.abs(degY).toFixed(0)}° ${degY > 0 ? "UP" : "DOWN"}`;
 
-  const snappedX = dragging && clampedX === 0;
-  const snappedY = dragging && clampedY === 0;
+  const snappedX = dragging && !altHeld && clampedX === 0;
+  const snappedY = dragging && !altHeld && clampedY === 0;
 
   return (
-    <div className="subpanel" style={{ marginTop: 12, gap: 12 }}>
-      <div
-        className="row"
-        style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}
-      >
-        <div>
-          <span className="setting-label" style={{ fontSize: 13 }}>
-            Headset FOV Overlay Placement
-          </span>
-          <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-            Drag the overlay anywhere inside your headset view. Updates live in VR.
-          </div>
-        </div>
-        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-          <span className="badge badge-neutral mono" style={{ fontSize: 11 }}>
-            {hLabel} · {vLabel}
+    <div className="vf-studio-wrap">
+      <div className="vf-studio-head">
+        <span className="tech-label tech-label-bright">HEADSET FOV OVERLAY PLACEMENT</span>
+        <div className="vf-studio-head-right">
+          <span className="vf-coord-pill">
+            {hLabel} // {vLabel}
           </span>
           <button
             type="button"
-            className="btn btn-sm btn-secondary"
+            className="hw-btn hw-btn-sm"
             onClick={() => {
               latestPosRef.current = { x: 0, y: 0 };
               setPos({ x: 0, y: 0 });
               onChange(0, 0);
             }}
           >
-            Center
+            CENTER
           </button>
-          <button
-            type="button"
-            className="btn btn-sm btn-secondary"
-            onClick={onReset}
-          >
-            Reset
+          <button type="button" className="hw-btn hw-btn-sm" onClick={onReset}>
+            RESET
           </button>
         </div>
       </div>
 
-      <div className="fov-pad-wrap">
+      <div
+        ref={padRef}
+        className={`fov-pad ${dragging ? "dragging" : ""}`}
+        onPointerDown={handlePadPointerDown}
+        onPointerMove={handlePadPointerMove}
+        onPointerUp={handlePadPointerUp}
+        onPointerCancel={handlePadPointerUp}
+        role="slider"
+        aria-label="Headset FOV overlay position"
+        aria-valuetext={`${hLabel}, ${vLabel}`}
+        tabIndex={0}
+      >
+        {/* Perimeter Degree Ticks */}
+        <div className="fov-perimeter-top" />
+        <div className="fov-perimeter-bottom" />
+        <div className="fov-perimeter-left" />
+        <div className="fov-perimeter-right" />
+
+        {/* Crosshair Axes & Dashed Optical Sweet Spot */}
+        <div className={`fov-axis-v ${snappedX ? "snapped" : ""}`} />
+        <div className={`fov-axis-h ${snappedY ? "snapped" : ""}`} />
+        <div className="fov-sweetspot">
+          <span className="fov-sweetspot-label">SWEET SPOT</span>
+        </div>
+        <div className="fov-center-dot" />
+
+        {/* Telemetry Stamps */}
+        <span className="fov-stamp fov-stamp-tl">HMD FOV (~77° × 58°)</span>
+        <span className="fov-stamp fov-stamp-tr">
+          {altHeld ? "SNAP: FREE [ALT]" : "SNAP: AXIS"}
+        </span>
+        <span className="fov-stamp fov-stamp-br">
+          {(clampedX / 10).toFixed(1)} cm, {(clampedY / 10).toFixed(1)} cm
+        </span>
+
+        {/* Draggable HUD Preview */}
         <div
-          ref={padRef}
-          className={`fov-pad ${dragging ? "dragging" : ""}`}
-          onPointerDown={handlePadPointerDown}
-          onPointerMove={handlePadPointerMove}
-          onPointerUp={handlePadPointerUp}
-          onPointerCancel={handlePadPointerUp}
-          role="slider"
-          aria-label="Headset FOV overlay position"
-          aria-valuetext={`${hLabel}, ${vLabel}`}
-          tabIndex={0}
+          className={`fov-hud-box ${dragging ? "dragging" : ""}`}
+          style={{
+            left: `${leftPct}%`,
+            top: `${topPct}%`,
+            width: displayMode === "fps-only" ? "auto" : `${Math.max(hudWidthPct, 14)}%`,
+            minWidth: displayMode === "fps-only" ? 42 : 96,
+            height: displayMode === "full" ? `${Math.max(hudHeightPct, 16)}%` : "auto",
+            backgroundColor:
+              displayMode === "fps-only"
+                ? `rgba(9, 9, 8, ${clamp(opacityPct, 0, 100) / 100})`
+                : `rgba(9, 9, 8, ${clamp(opacityPct, 20, 100) / 100})`,
+          }}
         >
-          {/* Optical lens vignette & grid */}
-          <div className="fov-pad-grid" />
-
-          {/* Dashed optical sweet-spot ring */}
-          <div className="fov-pad-sweetspot">
-            <span className="fov-pad-sweetspot-label">Sweet Spot</span>
-          </div>
-
-          {/* Center gaze crosshair */}
-          <div className={`fov-pad-axis-v ${snappedX ? "snapped" : ""}`} />
-          <div className={`fov-pad-axis-h ${snappedY ? "snapped" : ""}`} />
-          <div className="fov-pad-center-dot" />
-
-          {/* Corner FOV hints */}
-          <span className="fov-pad-corner top-left">HMD FOV (~77° × 58°)</span>
-          <span className="fov-pad-corner bottom-right mono">
-            {(clampedX / 10).toFixed(1)} cm, {(clampedY / 10).toFixed(1)} cm
-          </span>
-
-          {/* Draggable HUD overlay preview */}
-          <div
-            className={`fov-hud-box ${displayMode} ${dragging ? "dragging" : ""}`}
-            style={{
-              left: `${leftPct}%`,
-              top: `${topPct}%`,
-              width: `${hudWidthPct}%`,
-              height: displayMode === "full" ? `${hudHeightPct}%` : undefined,
-              minHeight:
-                displayMode === "compact"
-                  ? Math.max(16, hudHeightPct * 2.4)
-                  : displayMode === "fps-only"
-                  ? Math.max(18, hudHeightPct * 1.4)
-                  : 24,
-              backgroundColor:
-                displayMode === "fps-only"
-                  ? "transparent"
-                  : `rgba(11, 16, 24, ${clamp(opacityPct, 20, 100) / 100})`,
-            }}
-          >
-            {displayMode === "fps-only" ? (
-              <div className="fov-hud-fps-only-inner">
-                <span className="fov-hud-fps-num">90</span>
+          {displayMode === "fps-only" ? (
+            <span className="fov-hud-fps-num">90</span>
+          ) : displayMode === "compact" ? (
+            <div className="fov-hud-compact-inner">
+              <span style={{ fontWeight: 600 }}>90 FPS</span>
+              <span className="text-muted">|</span>
+              <span className="text-bone">8.4ms</span>
+            </div>
+          ) : (
+            <div className="fov-hud-full-inner">
+              <div className="fov-hud-full-row">
+                <span className="text-muted">FPS</span>
+                <span className="text-phosphor" style={{ fontWeight: 600 }}>
+                  90.0
+                </span>
               </div>
-            ) : displayMode === "compact" ? (
-              <div className="fov-hud-compact-inner">
-                <span className="fov-hud-fps-num">90</span>
-                <span className="fov-hud-chip">GPU</span>
-                <span className="fov-hud-chip">CPU</span>
-                <span className="fov-hud-chip">VRAM</span>
+              <div className="fov-hud-full-row">
+                <span className="text-muted">GPU</span>
+                <span className="text-bone">7.8ms</span>
               </div>
-            ) : (
-              <div className="fov-hud-full-inner">
-                <div className="fov-hud-ring">
-                  <span>90</span>
-                </div>
-                <div className="fov-hud-graphs">
-                  <div className="fov-hud-bar cyan" />
-                  <div className="fov-hud-bar indigo" />
-                  <div className="fov-hud-bar green" />
-                </div>
+              <div className="fov-hud-full-row">
+                <span className="text-muted">CPU</span>
+                <span className="text-bone">4.2ms</span>
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </div>
 
-      <div className="muted" style={{ fontSize: 11.5 }}>
-        Tip: Hold <span className="mono">Alt</span> while dragging to disable center-axis
-        snapping. The overlay scales live with the HUD Scale &amp; Display Mode settings above.
+      <div className="vf-footer-tip">
+        DRAG OVERLAY INSIDE VIEWFINDER • HOLD [ALT] TO DISABLE CENTER-AXIS SNAPPING • UPDATES LIVE IN VR
       </div>
     </div>
   );
