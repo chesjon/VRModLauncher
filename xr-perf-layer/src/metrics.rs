@@ -173,7 +173,14 @@ impl FrameMetrics {
         self.begin_start = Some(Instant::now());
     }
 
-    pub fn on_end_frame(&mut self, hw: HardwareTelemetry, hw_gpu_ms: Option<f32>) {
+    /// `hw_gpu_ms` is the xrBeginFrame..xrEndFrame timestamp span; `gpu_busy_ms` is the GPU time
+    /// this process used since the previous frame.
+    pub fn on_end_frame(
+        &mut self,
+        hw: HardwareTelemetry,
+        hw_gpu_ms: Option<f32>,
+        gpu_busy_ms: Option<f32>,
+    ) {
         let now = Instant::now();
         self.total_frames = self.total_frames.wrapping_add(1);
 
@@ -249,29 +256,31 @@ impl FrameMetrics {
         // 5. GPU frametime: prefer true per-frame D3D11/D3D12 hardware GPU timestamp queries
         //    when they bracket the actual 3D scene render. In UEVR (especially DX12), the engine
         //    renders the scene *before* xrBeginFrame and xrBeginFrame..xrEndFrame only wraps the
-        //    ~0.2 ms swapchain copy; detect that case and use NVML GPU utilization * frame_ms.
+        //    ~0.2 ms swapchain copy; detect that case and use this process's GPU busy time, or
+        //    whole-GPU NVML utilization * frame_ms where the busy counter is unavailable.
         if let Some(measured) = hw_gpu_ms {
             self.last_hw_gpu_ms = Some(measured);
         }
         let nvml_gpu_ms = hw
             .gpu_load_pct
             .map(|load_pct| (frame_ms * (load_pct as f32 / 100.0)).clamp(0.1, frame_ms));
+        let whole_frame_gpu_ms = gpu_busy_ms
+            .map(|ms| ms.clamp(0.05, 250.0))
+            .or(nvml_gpu_ms);
 
         let gpu_ms = match hw_gpu_ms.or(self.last_hw_gpu_ms) {
             Some(measured) => {
-                let is_blit_only = match (nvml_gpu_ms, hw.gpu_load_pct) {
-                    (Some(nvml_ms), Some(load_pct)) => {
-                        load_pct >= 15 && measured < (nvml_ms * 0.35).min(1.5)
-                    }
-                    _ => measured < 0.6 && cpu_app_ms > 2.5,
+                let is_blit_only = match whole_frame_gpu_ms {
+                    Some(whole) => whole >= frame_ms * 0.15 && measured < (whole * 0.35).min(1.5),
+                    None => measured < 0.6 && cpu_app_ms > 2.5,
                 };
                 if is_blit_only {
-                    nvml_gpu_ms.unwrap_or(cpu_app_ms)
+                    whole_frame_gpu_ms.unwrap_or(cpu_app_ms)
                 } else {
                     measured.clamp(0.05, 250.0)
                 }
             }
-            None => nvml_gpu_ms.unwrap_or(cpu_app_ms),
+            None => whole_frame_gpu_ms.unwrap_or(cpu_app_ms),
         };
 
         // 6. Missed / reprojected frame detection (> 1.25x display period)
@@ -441,7 +450,7 @@ mod tests {
                 acc = acc.wrapping_add(1);
                 std::hint::black_box(acc);
             }
-            metrics.on_end_frame(hw.clone(), None);
+            metrics.on_end_frame(hw.clone(), None, None);
         }
 
         let snap = metrics.snapshot(hw);
@@ -477,7 +486,7 @@ mod tests {
 
         for i in 0..10 {
             let gpu_sample = if i == 5 { 14.5 } else { 6.2 };
-            metrics.on_end_frame(hw.clone(), Some(gpu_sample));
+            metrics.on_end_frame(hw.clone(), Some(gpu_sample), None);
         }
 
         let snap = metrics.snapshot(hw);
@@ -488,5 +497,25 @@ mod tests {
         assert!((snap.gpu_history_ms[9] - 6.2).abs() < 0.01);
         // Smoothed readout should be much closer to 6.2 than 14.5 after 4 normal frames.
         assert!(snap.gpu_ms < 10.0, "expected EMA gpu_ms to decay, got {}", snap.gpu_ms);
+    }
+
+    #[test]
+    fn blit_only_timestamps_use_process_gpu_busy_time() {
+        let hw = HardwareTelemetry {
+            gpu_load_pct: Some(95),
+            ..Default::default()
+        };
+        let last_gpu_ms = |span: Option<f32>, busy: Option<f32>| {
+            let mut metrics = FrameMetrics::new();
+            metrics.on_end_frame(hw, span, busy); // first frame_ms is the 11.11 ms budget
+            metrics.snapshot(hw).gpu_history_ms[0]
+        };
+
+        // UEVR DX12: the span only covers the swapchain copy.
+        assert!((last_gpu_ms(Some(0.16), Some(6.3)) - 6.3).abs() < 0.01);
+        // Native OpenXR: the span covers the scene and stays authoritative.
+        assert!((last_gpu_ms(Some(6.2), Some(6.3)) - 6.2).abs() < 0.01);
+        // Busy counter unavailable: unchanged NVML fallback.
+        assert!((last_gpu_ms(Some(0.16), None) - 11.11 * 0.95).abs() < 0.01);
     }
 }

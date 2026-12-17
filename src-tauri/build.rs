@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../xr-perf-layer/src/d3d_upload.rs");
     println!("cargo:rerun-if-changed=../xr-perf-layer/src/desktop_mirror.rs");
     println!("cargo:rerun-if-changed=../xr-perf-layer/src/gpu_timer.rs");
+    println!("cargo:rerun-if-changed=../xr-perf-layer/src/gpu_busy.rs");
 
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let layer_manifest = manifest_dir.join("..").join("xr-perf-layer").join("Cargo.toml");

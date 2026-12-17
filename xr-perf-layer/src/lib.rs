@@ -7,6 +7,7 @@
 
 mod d3d_upload;
 mod desktop_mirror;
+mod gpu_busy;
 mod gpu_timer;
 mod hud_render;
 mod hw_sensors;
@@ -14,9 +15,10 @@ mod ipc;
 mod metrics;
 
 use d3d_upload::{D3D11Uploader, D3D12Uploader, GraphicsUploader};
+use gpu_busy::GpuBusyCounter;
 use gpu_timer::{D3D11GpuTimer, D3D12GpuTimer, GpuTimer};
 use hud_render::{hud_dimensions_for_mode, HudCanvas, HUD_HEIGHT, HUD_WIDTH};
-use hw_sensors::HardwareSensors;
+use hw_sensors::{adapter_luid_d3d11, adapter_luid_d3d12, HardwareSensors};
 use ipc::{
     GraphicsApiKind, HudAnchor, HudConfigSnapshot, HudDisplayMode, SharedMemHandle,
     CTRL_FLAG_LEFT_DETECTED, CTRL_FLAG_LEFT_TRACKED, CTRL_FLAG_RIGHT_DETECTED,
@@ -138,6 +140,7 @@ struct SessionState {
     swapchain: xr::Swapchain,
     uploader: Option<GraphicsUploader>,
     gpu_timer: Option<GpuTimer>,
+    gpu_busy: Option<GpuBusyCounter>,
     sensors: HardwareSensors,
     canvas: HudCanvas,
     metrics: FrameMetrics,
@@ -714,6 +717,13 @@ unsafe extern "system" fn hook_create_session(
         GraphicsApiKind::Unknown => None,
     };
 
+    let gpu_busy = match api_kind {
+        GraphicsApiKind::D3D11 => adapter_luid_d3d11(device_ptr),
+        GraphicsApiKind::D3D12 => adapter_luid_d3d12(device_ptr),
+        GraphicsApiKind::Unknown => None,
+    }
+    .and_then(GpuBusyCounter::new);
+
     let sensors = match api_kind {
         GraphicsApiKind::D3D11 => HardwareSensors::new_d3d11(device_ptr),
         GraphicsApiKind::D3D12 => HardwareSensors::new_d3d12(device_ptr),
@@ -740,6 +750,7 @@ unsafe extern "system" fn hook_create_session(
             swapchain,
             uploader,
             gpu_timer,
+            gpu_busy,
             sensors,
             canvas: HudCanvas::new(),
             metrics: FrameMetrics::new(),
@@ -2029,8 +2040,9 @@ unsafe extern "system" fn hook_end_frame(
         }
 
         let hw_gpu_ms = sess.gpu_timer.as_mut().and_then(|t| t.end_frame());
+        let gpu_busy_ms = sess.gpu_busy.as_mut().and_then(|c| c.sample());
         let hw = sess.sensors.latest();
-        sess.metrics.on_end_frame(hw, hw_gpu_ms);
+        sess.metrics.on_end_frame(hw, hw_gpu_ms, gpu_busy_ms);
 
         // --- In-Headset 6DOF VR Placement Edit Mode ---
         let mut is_grabbing = false;

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::core::{Interface, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows::Win32::Foundation::{FreeLibrary, HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::{
@@ -446,6 +446,20 @@ unsafe fn adapter_from_d3d12(device_ptr: *mut c_void) -> Option<IDXGIAdapter3> {
     let luid = dev.GetAdapterLuid();
     let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
     factory.EnumAdapterByLuid(luid).ok()
+}
+
+/// LUID of the adapter the game renders on.
+///
+/// # Safety
+/// `device_ptr` must be null or a valid `ID3D11Device*`.
+pub unsafe fn adapter_luid_d3d11(device_ptr: *mut c_void) -> Option<LUID> {
+    Some(adapter_from_d3d11(device_ptr)?.GetDesc().ok()?.AdapterLuid)
+}
+
+/// # Safety
+/// `device_ptr` must be null or a valid `ID3D12Device*`.
+pub unsafe fn adapter_luid_d3d12(device_ptr: *mut c_void) -> Option<LUID> {
+    Some(ID3D12Device::from_raw_borrowed(&device_ptr)?.GetAdapterLuid())
 }
 
 // Keep unused import lint quiet if needed
